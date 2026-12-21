@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import shutil
@@ -47,11 +48,13 @@ class SessionStore:
         d = self._safe_dir(doc_id)
         d.mkdir(parents=True, exist_ok=True)
         (d / "document.pdf").write_bytes(pdf_bytes)
+        pdf_sha256 = hashlib.sha256(pdf_bytes).hexdigest()
         now = time.time()
         meta = {
             "doc_id": doc_id,
             "filename": filename,
             "size": len(pdf_bytes),
+            "pdf_sha256": pdf_sha256,
             "password": password or "",
             "created_at": now,
             "updated_at": now,
@@ -82,19 +85,76 @@ class SessionStore:
             return None
         return p.read_bytes()
 
+    def _invalidate_paired_docx_locked(self, d: Path) -> None:
+        for fname in ("paired.docx", "paired_docx_meta.json"):
+            fp = d / fname
+            if fp.exists():
+                try:
+                    fp.unlink()
+                except OSError:
+                    pass
+
     def update_pdf(self, doc_id: str, pdf_bytes: bytes, filename: Optional[str] = None) -> dict:
         with self._lock:
             meta = self.get_meta(doc_id)
             if not meta:
                 raise FileNotFoundError("Document session not found or expired.")
             d = self._safe_dir(doc_id)
+            self._invalidate_paired_docx_locked(d)
             (d / "document.pdf").write_bytes(pdf_bytes)
             meta["size"] = len(pdf_bytes)
+            meta["pdf_sha256"] = hashlib.sha256(pdf_bytes).hexdigest()
             if filename:
                 meta["filename"] = filename
             meta["updated_at"] = time.time()
             (d / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
             return meta
+
+    def save_paired_docx(
+        self,
+        doc_id: str,
+        docx_bytes: bytes,
+        *,
+        pdf_sha256: str,
+        filename: str,
+        stats: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            meta = self.get_meta(doc_id)
+            if not meta:
+                raise FileNotFoundError("Document session not found or expired.")
+            d = self._safe_dir(doc_id)
+            (d / "paired.docx").write_bytes(docx_bytes)
+            paired_meta = {
+                "filename": filename,
+                "size_bytes": len(docx_bytes),
+                "pdf_sha256": pdf_sha256,
+                "stats": stats or {},
+                "updated_at": time.time(),
+            }
+            (d / "paired_docx_meta.json").write_text(json.dumps(paired_meta), encoding="utf-8")
+            return paired_meta
+
+    def get_paired_docx(self, doc_id: str) -> Optional[tuple[bytes, dict[str, Any]]]:
+        with self._lock:
+            meta = self.get_meta(doc_id)
+            if not meta:
+                return None
+            d = self._safe_dir(doc_id)
+            docx_path = d / "paired.docx"
+            meta_path = d / "paired_docx_meta.json"
+            pdf_path = d / "document.pdf"
+            if not docx_path.exists() or not meta_path.exists() or not pdf_path.exists():
+                return None
+            try:
+                paired_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                current_sha = hashlib.sha256(pdf_path.read_bytes()).hexdigest()
+                if paired_meta.get("pdf_sha256") != current_sha:
+                    self._invalidate_paired_docx_locked(d)
+                    return None
+                return docx_path.read_bytes(), paired_meta
+            except Exception:
+                return None
 
     def delete(self, doc_id: str) -> bool:
         try:

@@ -1,0 +1,13 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@chuvadi/document-model": ["../document-model/src/index.ts"],
+      "@chuvadi/commands": ["../commands/src/index.ts"],
+      "@chuvadi/pdf-engine-adapters": ["../pdf-engine-adapters/src/index.ts"],
+      "@chuvadi/test-fixtures": ["../test-fixtures/src/index.ts"]
+    }
+  },
+  "include": ["src", "tests"]
+}

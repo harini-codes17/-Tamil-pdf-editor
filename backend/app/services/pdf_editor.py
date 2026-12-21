@@ -5,6 +5,13 @@ from typing import Optional
 import pymupdf
 from ..security import AppError, hex_to_rgb_float
 from .pdf_core import open_pdf_checked
+from .tamil_pdf_fonts import (
+    clean_font_family,
+    measure_shaped_text_width,
+    needs_unicode_shaping,
+    overlay_shaped_tamil_text,
+    resolve_font_for_text,
+)
 
 _SAFE_LINK_URI_RE = re.compile(r"^(?:https?://|mailto:|#page=)", re.IGNORECASE)
 
@@ -71,6 +78,293 @@ def _decode_data_url(data_url: str) -> bytes:
     return base64.b64decode(b64)
 
 
+def _build_page_font_index(page: pymupdf.Page) -> dict[str, tuple[int, str]]:
+    """Map font name/basefont lowercased -> (xref, clean_basefont)."""
+    index: dict[str, tuple[int, str]] = {}
+    try:
+        for f in page.get_fonts(full=True) or []:
+            xref = int(f[0] or 0)
+            raw_bf = str(f[3] or f[4] or "").strip()
+            clean_bf = raw_bf.split("+", 1)[1] if "+" in raw_bf else raw_bf
+            fam, _, _ = clean_font_family(clean_bf)
+            for key in (raw_bf, clean_bf, str(f[4] or ""), fam):
+                if key:
+                    index.setdefault(key.lower(), (xref, clean_bf))
+    except Exception:
+        pass
+    return index
+
+
+def _inspect_span_context(
+    page: pymupdf.Page,
+    rect: pymupdf.Rect,
+    span_id: Optional[str] = None,
+) -> dict:
+    """
+    Inspect existing spans on `page` before redaction to capture:
+      - matched target span's font, xref, size, color, bold, italic, origin
+      - containing block bbox
+      - nearest sibling spans (left, right, above, below) for collision-free redaction & reflow
+    """
+    font_index = _build_page_font_index(page)
+    td = page.get_text("dict")
+    all_spans: list[dict] = []
+    block_idx = 0
+    for b in td.get("blocks", []):
+        if b.get("type") != 0:
+            continue
+        b_bbox = pymupdf.Rect(b.get("bbox", [0, 0, 0, 0]))
+        raw_items: list[dict] = []
+        for ln in b.get("lines", []):
+            for sp in ln.get("spans", []):
+                t = sp.get("text", "")
+                if not t:
+                    continue
+                sb = pymupdf.Rect(sp.get("bbox", [0, 0, 0, 0]))
+                so = sp.get("origin", [sb.x0, sb.y1])
+                raw_items.append({
+                    "sp": sp,
+                    "bbox": sb,
+                    "origin_y": float(so[1]) if len(so) >= 2 else float(sb.y1),
+                    "x0": sb.x0,
+                    "size": float(sp.get("size", 11.0)),
+                })
+        if not raw_items:
+            continue
+        raw_items.sort(key=lambda it: (round(it["origin_y"], 1), it["x0"]))
+        vis_lines: list[list[dict]] = []
+        for it in raw_items:
+            if not vis_lines or abs(it["origin_y"] - vis_lines[-1][0]["origin_y"]) > max(2.5, vis_lines[-1][0]["size"] * 0.45):
+                vis_lines.append([it])
+            else:
+                vis_lines[-1].append(it)
+
+        for l_idx, vline in enumerate(vis_lines):
+            vline.sort(key=lambda it: it["x0"])
+            for s_idx, it in enumerate(vline):
+                sp = it["sp"]
+                sid = f"p{page.number + 1}_b{block_idx}_l{l_idx}_s{s_idx}"
+                all_spans.append({
+                    "span_id": sid,
+                    "bbox": it["bbox"],
+                    "origin_y": it["origin_y"],
+                    "sp": sp,
+                    "block_bbox": b_bbox,
+                    "line_index": l_idx,
+                })
+        block_idx += 1
+
+    target = None
+    if span_id:
+        for item in all_spans:
+            if item["span_id"] == span_id:
+                target = item
+                break
+    if target is None:
+        best_area = 0.0
+        for item in all_spans:
+            inter = item["bbox"] & rect
+            if not inter.is_empty:
+                area = inter.width * inter.height
+                if area > best_area:
+                    best_area = area
+                    target = item
+
+    ctx: dict = {
+        "origin_y": None,
+        "font": None,
+        "font_xref": None,
+        "size": None,
+        "color_rgb": None,
+        "bold": None,
+        "italic": None,
+        "block_bbox": None,
+        "target_bbox": None,
+        "right_sib_x0": None,
+        "left_sib_x1": None,
+        "above_sib_y1": None,
+        "below_sib_y0": None,
+    }
+    if target is not None:
+        sp = target["sp"]
+        sp_font = str(sp.get("font") or "")
+        sp_clean = sp_font.split("+", 1)[1] if "+" in sp_font else sp_font
+        sp_fam, nb, ni = clean_font_family(sp_clean)
+        flags = int(sp.get("flags", 0))
+        c_int = int(sp.get("color", 0))
+        fx_info = font_index.get(sp_clean.lower()) or font_index.get(sp_fam.lower())
+
+        ctx["origin_y"] = target["origin_y"]
+        ctx["font"] = sp_clean or sp_font
+        ctx["font_xref"] = fx_info[0] if fx_info else None
+        ctx["size"] = float(sp.get("size", 12.0))
+        ctx["color_rgb"] = (
+            ((c_int >> 16) & 255) / 255.0,
+            ((c_int >> 8) & 255) / 255.0,
+            (c_int & 255) / 255.0,
+        )
+        ctx["bold"] = bool(flags & 16) or nb
+        ctx["italic"] = bool(flags & 2) or ni
+        ctx["block_bbox"] = target["block_bbox"]
+        ctx["target_bbox"] = target["bbox"]
+
+        tb = target["bbox"]
+        tol_y = max(3.0, ctx["size"] * 0.45)
+        for item in all_spans:
+            if item is target:
+                continue
+            sb = item["bbox"]
+            # Same visual baseline?
+            if abs(item["origin_y"] - target["origin_y"]) <= tol_y:
+                if sb.x0 >= tb.x1 - 1.5:
+                    if ctx["right_sib_x0"] is None or sb.x0 < ctx["right_sib_x0"]:
+                        ctx["right_sib_x0"] = sb.x0
+                elif sb.x1 <= tb.x0 + 1.5:
+                    if ctx["left_sib_x1"] is None or sb.x1 > ctx["left_sib_x1"]:
+                        ctx["left_sib_x1"] = sb.x1
+            else:
+                # Check horizontal overlap for vertical neighbors
+                if sb.x1 > rect.x0 + 1.0 and sb.x0 < rect.x1 - 1.0:
+                    if sb.y1 <= tb.y0 + 1.5:
+                        if ctx["above_sib_y1"] is None or sb.y1 > ctx["above_sib_y1"]:
+                            ctx["above_sib_y1"] = sb.y1
+                    elif sb.y0 >= tb.y1 - 1.5:
+                        if ctx["below_sib_y0"] is None or sb.y0 < ctx["below_sib_y0"]:
+                            ctx["below_sib_y0"] = sb.y0
+    return ctx
+
+
+def _resolve_redact_fill(op: dict) -> tuple[float, float, float] | bool:
+    """
+    Preserve colored banners / table cells when `fill` is null/transparent/omitted,
+    while honoring explicit hex colors when supplied.
+    """
+    if "fill" not in op:
+        return False
+    raw = op.get("fill")
+    if raw is None:
+        return False
+    if isinstance(raw, str) and raw.strip().lower() in ("", "none", "transparent", "null"):
+        return False
+    return hex_to_rgb_float(raw, (1.0, 1.0, 1.0))
+
+
+def _apply_single_text_replace(doc: pymupdf.Document, page: pymupdf.Page, op: dict) -> bool:
+    rv = op.get("rect")
+    if not rv or len(rv) != 4:
+        return False
+    rect = pymupdf.Rect(*[float(v) for v in rv])
+    span_id = op.get("span_id")
+    preserve_others = bool(op.get("preserve_other_spans", True))
+
+    ctx = _inspect_span_context(page, rect, span_id=span_id)
+    txt = str(op.get("text", ""))
+
+    req_font_xref = op.get("fontXref") if op.get("fontXref") is not None else ctx["font_xref"]
+    req_font_family = op.get("fontFamily") or op.get("font") or ctx["font"] or "Helvetica"
+    req_font_name = op.get("font") or ctx["font"]
+    req_bold = op.get("bold") if op.get("bold") is not None else ctx["bold"]
+    req_italic = op.get("italic") if op.get("italic") is not None else ctx["italic"]
+    fsize = max(6.0, min(96.0, float(op.get("fontSize") if op.get("fontSize") is not None else (ctx["size"] or 12.0))))
+    default_rgb = ctx["color_rgb"] or (0.0, 0.0, 0.0)
+    rgb = hex_to_rgb_float(op.get("color"), default_rgb) if op.get("color") else default_rgb
+    align_map = {"left": 0, "center": 1, "right": 2, "justify": 3}
+    align = align_map.get(str(op.get("align", "left")).lower(), 0)
+
+    # Resolve font BEFORE redaction so embedded font bytes are extracted safely
+    resolved_font = resolve_font_for_text(
+        doc,
+        font_xref=req_font_xref,
+        font_name=req_font_name,
+        font_family=req_font_family,
+        bold=req_bold,
+        italic=req_italic,
+        text=txt,
+    )
+
+    redact_rect = pymupdf.Rect(rect)
+    if preserve_others:
+        tb = ctx["target_bbox"]
+        if ctx["right_sib_x0"] is not None and ctx["right_sib_x0"] >= redact_rect.x0 + 4.0:
+            redact_rect.x1 = min(redact_rect.x1, ctx["right_sib_x0"] - 0.1)
+        if ctx["left_sib_x1"] is not None and ctx["left_sib_x1"] <= redact_rect.x1 - 4.0:
+            redact_rect.x0 = max(redact_rect.x0, ctx["left_sib_x1"] + 0.1)
+        if ctx["above_sib_y1"] is not None and ctx["above_sib_y1"] > redact_rect.y0 - 0.2:
+            inset_top = min(0.5, max(0.0, ctx["above_sib_y1"] - redact_rect.y0 + 0.1))
+            if tb is None or (redact_rect.y0 + inset_top) <= tb.y0 + 0.5:
+                redact_rect.y0 += inset_top
+        if ctx["below_sib_y0"] is not None and ctx["below_sib_y0"] < redact_rect.y1 + 0.2:
+            inset_bot = min(0.5, max(0.0, redact_rect.y1 - ctx["below_sib_y0"] + 0.1))
+            if tb is None or (redact_rect.y1 - inset_bot) >= tb.y1 - 0.5:
+                redact_rect.y1 -= inset_bot
+
+    redact_fill = _resolve_redact_fill(op)
+    page.add_redact_annot(redact_rect, fill=redact_fill)
+    page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
+
+    if not txt:
+        return True
+
+    use_shaped = (
+        needs_unicode_shaping(txt)
+        or resolved_font.font_bytes is not None
+        or resolved_font.source == "mupdf_noto_serif_tamil"
+    )
+
+    block_bbox = ctx["block_bbox"]
+    page_right = page.rect.width - 24.0
+    if ctx["right_sib_x0"] is not None:
+        max_avail_x1 = max(rect.x1, ctx["right_sib_x0"] - 3.0)
+        has_right_sib = True
+    else:
+        blk_x1 = block_bbox.x1 if block_bbox is not None else rect.x1
+        max_avail_x1 = min(page_right, max(rect.x1, blk_x1, page.rect.width - 36.0))
+        has_right_sib = False
+
+    if use_shaped:
+        text_w = measure_shaped_text_width(txt, resolved_font=resolved_font, font_size=fsize)
+        if text_w <= rect.width + 2.5:
+            target_box = pymupdf.Rect(rect.x0, rect.y0, max(rect.x1 + 3.0, rect.x0 + text_w + 2.0), rect.y1)
+            single_line = True
+        elif not has_right_sib and text_w <= (max_avail_x1 - rect.x0) + 2.5:
+            target_box = pymupdf.Rect(rect.x0, rect.y0, min(page_right, rect.x0 + text_w + 4.0), rect.y1)
+            single_line = True
+        else:
+            # Wrap cleanly within available width without colliding with sibling spans
+            wrap_x1 = max(rect.x1, max_avail_x1) if not has_right_sib else max(rect.width + rect.x0, max_avail_x1)
+            wrap_y1 = ctx["below_sib_y0"] - 2.0 if ctx["below_sib_y0"] is not None else max(rect.y1 + fsize * 3.0, page.rect.height - 24.0)
+            target_box = pymupdf.Rect(rect.x0, rect.y0, wrap_x1, max(rect.y1 + fsize * 1.6, wrap_y1))
+            single_line = False
+
+        overlay_shaped_tamil_text(
+            page,
+            target_box,
+            txt,
+            resolved_font=resolved_font,
+            font_size=fsize,
+            color_rgb=rgb,
+            align=align,
+            target_baseline_y=ctx["origin_y"] if single_line else None,
+            single_line=single_line,
+        )
+    else:
+        fname = FONT_MAP.get(resolved_font.font_name, FONT_MAP.get(op.get("font", "Helvetica"), "helv"))
+        box_x1 = max_avail_x1 if not has_right_sib else max(rect.x1, max_avail_x1)
+        box = pymupdf.Rect(rect.x0, rect.y0, max(box_x1, rect.x0 + 40), rect.y1 + max(18.0, fsize * 1.5))
+        rc = page.insert_textbox(box, txt, fontsize=fsize, fontname=fname, color=rgb, align=align, overlay=True)
+        if rc < 0:
+            base_y = ctx["origin_y"] if ctx["origin_y"] is not None else (rect.y0 + fsize)
+            page.insert_text(
+                pymupdf.Point(rect.x0, base_y),
+                txt,
+                fontsize=fsize,
+                fontname=fname,
+                color=rgb,
+                overlay=True,
+            )
+    return True
+
+
 def commit_editor_operations(
     pdf_bytes: bytes,
     operations: list[dict],
@@ -113,12 +407,45 @@ def commit_editor_operations(
                     txt = str(op.get("text", ""))
                     if not txt:
                         continue
-                    fname = FONT_MAP.get(op.get("font", "Helvetica"), "helv")
                     fsize = max(6.0, min(96.0, float(op.get("fontSize", 14))))
                     rgb = hex_to_rgb_float(op.get("color"), (0.0, 0.0, 0.0))
                     align_map = {"left": 0, "center": 1, "right": 2, "justify": 3}
                     align = align_map.get(str(op.get("align", "left")).lower(), 0)
                     rect = pymupdf.Rect(x, y, x + w, y + h)
+
+                    req_font_fam = op.get("fontFamily") or op.get("font")
+                    req_font_xref = op.get("fontXref")
+                    req_bold = op.get("bold")
+                    req_italic = op.get("italic")
+                    if (
+                        needs_unicode_shaping(txt)
+                        or req_font_xref is not None
+                        or op.get("fontFamily") is not None
+                        or (req_font_fam and req_font_fam not in FONT_MAP)
+                    ):
+                        rf = resolve_font_for_text(
+                            doc,
+                            font_xref=req_font_xref,
+                            font_name=op.get("font"),
+                            font_family=req_font_fam,
+                            bold=req_bold,
+                            italic=req_italic,
+                            text=txt,
+                        )
+                        if rf.font_bytes is not None or rf.source == "mupdf_noto_serif_tamil" or needs_unicode_shaping(txt):
+                            overlay_shaped_tamil_text(
+                                page,
+                                rect,
+                                txt,
+                                resolved_font=rf,
+                                font_size=fsize,
+                                color_rgb=rgb,
+                                align=align,
+                            )
+                            applied += 1
+                            continue
+
+                    fname = FONT_MAP.get(op.get("font", "Helvetica"), "helv")
                     rc = page.insert_textbox(
                         rect, txt, fontsize=fsize, fontname=fname, color=rgb, align=align, overlay=True
                     )
@@ -129,36 +456,20 @@ def commit_editor_operations(
                     applied += 1
 
                 elif otype == "text_replace":
-                    rv = op.get("rect")
-                    if not rv or len(rv) != 4:
-                        continue
-                    rect = pymupdf.Rect(*[float(v) for v in rv])
-                    bg = hex_to_rgb_float(op.get("fill"), (1.0, 1.0, 1.0))
-                    page.add_redact_annot(rect, fill=bg)
-                    page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
-                    txt = str(op.get("text", ""))
-                    if txt:
-                        fname = FONT_MAP.get(op.get("font", "Helvetica"), "helv")
-                        fsize = max(6.0, min(96.0, float(op.get("fontSize", 12))))
-                        rgb = hex_to_rgb_float(op.get("color"), (0.0, 0.0, 0.0))
-                        align_map = {"left": 0, "center": 1, "right": 2, "justify": 3}
-                        align = align_map.get(str(op.get("align", "left")).lower(), 0)
-                        box = pymupdf.Rect(
-                            rect.x0, rect.y0, max(rect.x1, rect.x0 + 40), rect.y1 + max(18.0, fsize * 1.5)
-                        )
-                        rc = page.insert_textbox(
-                            box, txt, fontsize=fsize, fontname=fname, color=rgb, align=align, overlay=True
-                        )
-                        if rc < 0:
-                            page.insert_text(
-                                pymupdf.Point(rect.x0, rect.y0 + fsize),
-                                txt,
-                                fontsize=fsize,
-                                fontname=fname,
-                                color=rgb,
-                                overlay=True,
-                            )
-                    applied += 1
+                    spans_arr = op.get("spans")
+                    if isinstance(spans_arr, list) and spans_arr:
+                        any_ok = False
+                        for sp_op in spans_arr:
+                            if isinstance(sp_op, dict):
+                                merged_sp = {**op, **sp_op}
+                                merged_sp.pop("spans", None)
+                                if _apply_single_text_replace(doc, page, merged_sp):
+                                    any_ok = True
+                        if any_ok:
+                            applied += 1
+                    else:
+                        if _apply_single_text_replace(doc, page, op):
+                            applied += 1
 
                 elif otype == "draw_path":
                     pts = op.get("points", [])

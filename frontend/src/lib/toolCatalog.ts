@@ -11,13 +11,6 @@ export interface ToolMeta {
 export const TOOL_CATALOG: ToolMeta[] = [
   // Tamil Studio
   {
-    id: 'tamil_pdf_to_word',
-    title: 'Tamil PDF to Word (.docx)',
-    desc: 'Native in-process Tamil PDF-to-DOCX engine with Nirmala UI complex-script styling & OCR artifact cleanup.',
-    category: 'tamil',
-    badge: 'Tamil',
-  },
-  {
     id: 'tamil_validate',
     title: 'Tamil Unicode Validator',
     desc: 'Inspect /ToUnicode CMaps, Tamil Unicode codepoints (U+0B80–0BFF), and legacy glyph fonts.',

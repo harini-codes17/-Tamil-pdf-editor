@@ -53,6 +53,11 @@ const EN: Dict = {
   redo: 'Redo',
   noRecent: 'No recent files yet. Open a PDF to get started.',
   noStarred: 'No starred documents yet. Star a recent file for quick access.',
+  analyzeTamilPdf: 'Analyze & Convert PDF',
+  downloadTxt: 'Download .txt',
+  downloadDocx: 'Download .docx',
+  tamilMarkingPreview: 'Visual Marking Preview',
+  convertedTamilText: 'Converted Unicode Tamil Output',
 };
 
 const TRANSLATIONS: Record<string, Partial<Dict>> = {
@@ -90,6 +95,11 @@ const TRANSLATIONS: Record<string, Partial<Dict>> = {
     redo: 'மீண்டும் செய்',
     noRecent: 'சமீபத்திய கோப்புகள் இன்னும் இல்லை. தொடங்க PDF திறக்கவும்.',
     noStarred: 'நட்சத்திரமிட்ட ஆவணங்கள் இல்லை.',
+    analyzeTamilPdf: 'PDF பகுப்பாய்வு செய்து மாற்று',
+    downloadTxt: '.txt பதிவிறக்கு',
+    downloadDocx: '.docx பதிவிறக்கு',
+    tamilMarkingPreview: 'காட்சி குறியீட்டு முன்னோட்டம்',
+    convertedTamilText: 'மாற்றப்பட்ட யூனிகோட் தமிழ் உரை',
   },
   hi: {
     navHome: 'होम',

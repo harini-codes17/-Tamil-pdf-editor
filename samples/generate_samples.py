@@ -4,10 +4,17 @@
 from __future__ import annotations
 
 import io
+import sys
 from pathlib import Path
 import pymupdf
 
 SAMPLES_DIR = Path(__file__).resolve().parent
+BACKEND_DIR = SAMPLES_DIR.parent / "backend"
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from app.services.tamil_pdf_fonts import overlay_shaped_tamil_text
+
 NIRMALA_FONT_PATH = Path(r"C:\Windows\Fonts\Nirmala.ttc")
 
 
@@ -104,79 +111,93 @@ def _write_blocks_page(page: pymupdf.Page, font: pymupdf.Font, blocks: list[tupl
 
 def generate_tamil_sample() -> Path:
     out_path = SAMPLES_DIR / "sample_tamil.pdf"
-    font = (
-        pymupdf.Font(fontfile=str(NIRMALA_FONT_PATH))
-        if NIRMALA_FONT_PATH.exists()
-        else pymupdf.Font("helv")
-    )
 
     doc = pymupdf.open()
     try:
         mediabox = pymupdf.paper_rect("a4")
+        x_left = 50.0
+        x_right = mediabox.width - 50.0
 
-        # Page 1
+        # Page 1 — multi-font HarfBuzz-shaped Tamil sample
         p1 = doc.new_page(width=mediabox.width, height=mediabox.height)
         p1_blocks = [
-            ("சுவடி ஸ்டுடியோ — தமிழ் மாதிரி ஆவணம்", 16.0, (0.76, 0.09, 0.36)),
+            ("சுவடி ஸ்டுடியோ — தமிழ் மாதிரி ஆவணம்", "Nirmala UI", 16.0, True, (0.76, 0.09, 0.36)),
             (
                 "தமிழ் மொழியின் செழுமையையும் இலக்கண மரபையும் பாதுகாக்கும் வகையில் இந்த மாதிரி PDF ஆவணம் உருவாக்கப்பட்டுள்ளது. இதில் யூனிகோட் எழுத்துகள் மற்றும் /ToUnicode CMap இணைக்கப்பட்டுள்ளன.",
+                "Nirmala Text",
                 11.0,
+                False,
                 (0.1, 0.1, 0.1),
             ),
-            ("பகுதி 1 : வினா – விடை", 13.0, (0.1, 0.1, 0.1)),
-            ("1. செம்மொழித் தமிழின் சிறப்புகள் யாவை?", 11.5, (0.76, 0.09, 0.36)),
+            ("பகுதி 1 : வினா – விடை", "Nirmala UI", 13.0, True, (0.1, 0.1, 0.1)),
+            ("1. செம்மொழித் தமிழின் சிறப்புகள் யாவை?", "Nirmala UI", 11.5, True, (0.76, 0.09, 0.36)),
             (
                 "விடை: தமிழ் மொழி தொன்மையும் இலக்கிய வளமும் தனித்தியங்கும் ஆற்றலும் கொண்ட உலகின் மூத்த செம்மொழிகளில் ஒன்றாகும்.",
+                "Nirmala Text",
                 10.5,
+                False,
                 (0.1, 0.1, 0.1),
             ),
-            ("2. திருக்குறளின் பெருமை குறித்து எழுதுக.", 11.5, (0.76, 0.09, 0.36)),
+            ("2. திருக்குறளின் பெருமை குறித்து எழுதுக.", "Nirmala UI", 11.5, True, (0.76, 0.09, 0.36)),
             (
                 "❖ அறம், பொருள், இன்பம் என்ற முப்பால்களில் 1330 குறட்பாக்களைத் திருவள்ளுவர் அருளியுள்ளார்.",
+                "Nirmala Text",
                 10.5,
+                False,
                 (0.1, 0.1, 0.1),
             ),
             (
                 "❖ உலகப் பொதுமறை எனப் போற்றப்படும் இந்நூல் அனைத்து மனிதர்களுக்கும் பொருந்தும் அறநெறிகளைக் கூறுகிறது.",
+                "Noto Serif Tamil",
                 10.5,
-                (0.1, 0.1, 0.1),
+                False,
+                (0.12, 0.23, 0.54),
             ),
         ]
-        # Write each block with its own TextWriter so distinct colors/sizes preserve cleanly
         y = 56.0
-        x_left = 50.0
-        x_right = mediabox.width - 50.0
-        for text, fsize, color in p1_blocks:
-            tw = pymupdf.TextWriter(p1.rect)
-            est_lines = max(1, len(text) // 52 + 1)
-            bh = est_lines * fsize * 1.65 + 10.0
-            rect = pymupdf.Rect(x_left, y, x_right, min(mediabox.height - 48.0, y + bh))
-            tw.fill_textbox(rect, text, font=font, fontsize=fsize)
-            tw.write_text(p1, color=color)
-            y += est_lines * fsize * 1.55 + 10.0
+        for text, fam, fsize, is_bold, color in p1_blocks:
+            rect = pymupdf.Rect(x_left, y, x_right, min(mediabox.height - 48.0, y + 220.0))
+            meta = overlay_shaped_tamil_text(
+                p1,
+                rect,
+                text,
+                font_family=fam,
+                font_size=fsize,
+                color_rgb=color,
+                bold=is_bold,
+            )
+            placed_h = float(meta.get("max_y1") or (fsize * 1.6)) - float(meta.get("first_y0") or 0.0)
+            y += max(fsize * 1.7, placed_h + 10.0)
 
         # Page 2
         p2 = doc.new_page(width=mediabox.width, height=mediabox.height)
         p2_blocks = [
-            ("பகுதி 2 : பலவுள் தெரிக", 13.5, (0.1, 0.1, 0.1)),
-            ("3. தமிழ் எழுத்துகளின் மொத்த எண்ணிக்கை எவ்வளவு?", 11.5, (0.76, 0.09, 0.36)),
-            ("(அ) 216   (ஆ) 247   (இ) 12   (ஈ) 18", 10.5, (0.1, 0.1, 0.1)),
-            ("விடை: (ஆ) 247", 10.5, (0.1, 0.1, 0.1)),
+            ("பகுதி 2 : பலவுள் தெரிக", "Nirmala UI", 13.5, True, (0.1, 0.1, 0.1)),
+            ("3. தமிழ் எழுத்துகளின் மொத்த எண்ணிக்கை எவ்வளவு?", "Nirmala UI", 11.5, True, (0.76, 0.09, 0.36)),
+            ("(அ) 216   (ஆ) 247   (இ) 12   (ஈ) 18", "Nirmala Text", 10.5, False, (0.1, 0.1, 0.1)),
+            ("விடை: (ஆ) 247", "Nirmala UI", 10.5, True, (0.1, 0.1, 0.1)),
             (
-                "இந்த இரண்டாம் பக்கத்தில் உள்ள தமிழ் உரை Word (.docx) கோப்பாக மாற்றப்படும்போது Nirmala UI எழுத்துருவுடன் தெளிவாக வடிவமைக்கப்படும்.",
+                "இந்த இரண்டாம் பக்கத்தில் உள்ள தமிழ் உரை Word (.docx) கோப்பாக மாற்றப்படும்போது பல எழுத்துருக்களுடன் தெளிவாக வடிவமைக்கப்படும்.",
+                "Noto Serif Tamil",
                 10.5,
-                (0.1, 0.1, 0.1),
+                False,
+                (0.12, 0.23, 0.54),
             ),
         ]
         y = 56.0
-        for text, fsize, color in p2_blocks:
-            tw = pymupdf.TextWriter(p2.rect)
-            est_lines = max(1, len(text) // 52 + 1)
-            bh = est_lines * fsize * 1.65 + 10.0
-            rect = pymupdf.Rect(x_left, y, x_right, min(mediabox.height - 48.0, y + bh))
-            tw.fill_textbox(rect, text, font=font, fontsize=fsize)
-            tw.write_text(p2, color=color)
-            y += est_lines * fsize * 1.55 + 10.0
+        for text, fam, fsize, is_bold, color in p2_blocks:
+            rect = pymupdf.Rect(x_left, y, x_right, min(mediabox.height - 48.0, y + 220.0))
+            meta = overlay_shaped_tamil_text(
+                p2,
+                rect,
+                text,
+                font_family=fam,
+                font_size=fsize,
+                color_rgb=color,
+                bold=is_bold,
+            )
+            placed_h = float(meta.get("max_y1") or (fsize * 1.6)) - float(meta.get("first_y0") or 0.0)
+            y += max(fsize * 1.7, placed_h + 10.0)
 
         doc.set_metadata({
             "title": "சுவடி ஸ்டுடியோ தமிழ் மாதிரி ஆவணம்",
@@ -185,7 +206,6 @@ def generate_tamil_sample() -> Path:
             "creator": "Chuvadi Studio",
             "producer": "Chuvadi Studio PDF Engine",
         })
-        doc.subset_fonts()
         doc.save(str(out_path), garbage=3, deflate=True)
     finally:
         doc.close()

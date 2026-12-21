@@ -41,12 +41,12 @@ function parseLocationRoute(): {
   }
   const path = window.location.pathname.replace(/\/+$/, '') || '/';
   const params = new URLSearchParams(window.location.search);
+  const tabParam = params.get('tab');
 
   if (path === '/' || path === '') return { nav: 'home', activeTool: null, tamilTab: 'converter' };
   if (path === '/recent') return { nav: 'recent', activeTool: null, tamilTab: 'converter' };
   if (path === '/starred') return { nav: 'starred', activeTool: null, tamilTab: 'converter' };
   if (path === '/tamil') {
-    const tabParam = params.get('tab');
     return {
       nav: 'tamil',
       activeTool: null,
@@ -66,7 +66,6 @@ function parseLocationRoute(): {
   if (path.startsWith('/tools/')) {
     const slug = path.slice('/tools/'.length);
     if (slug === 'tamil_validate') return { nav: 'tamil', activeTool: null, tamilTab: 'validator' };
-    if (slug === 'tamil_pdf_to_word') return { nav: 'tamil', activeTool: null, tamilTab: 'converter' };
     if (VALID_TOOL_IDS.has(slug)) {
       return { nav: 'tools', activeTool: slug as ToolId, tamilTab: 'converter' };
     }
@@ -79,7 +78,7 @@ function parseLocationRoute(): {
 function buildRoutePath(nav: NavSection, activeTool: ToolId | null, tamilTab: TamilTab): string {
   if (nav === 'home') return '/';
   if (nav === 'tools') return activeTool ? `/tools/${activeTool}` : '/tools';
-  if (nav === 'tamil') return tamilTab === 'validator' ? '/tamil?tab=validator' : '/tamil';
+  if (nav === 'tamil') return tamilTab === 'validator' ? '/tamil?tab=validator' : '/tamil?tab=converter';
   return `/${nav}`;
 }
 
@@ -287,10 +286,6 @@ export default function App() {
   const openTool = (id: ToolId) => {
     if (id === 'tamil_validate') {
       navigateTo('tamil', null, 'validator');
-      return;
-    }
-    if (id === 'tamil_pdf_to_word') {
-      navigateTo('tamil', null, 'converter');
       return;
     }
     navigateTo('tools', id);
@@ -640,7 +635,7 @@ export default function App() {
                   </h2>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                     {[
-                      { icon: <Languages size={18} />, label: t(settings.language, 'convertTamilPdf'), onClick: () => openTool('tamil_pdf_to_word') },
+                      { icon: <FileText size={18} />, label: 'PDF to Word', onClick: () => openTool('to_docx') },
                       { icon: <Layers size={18} />, label: 'Merge PDFs', onClick: () => openTool('merge') },
                       { icon: <Scissors size={18} />, label: 'Split PDF', onClick: () => openTool('split') },
                       { icon: <Minimize2 size={18} />, label: 'Compress PDF', onClick: () => openTool('compress') },
@@ -754,7 +749,13 @@ export default function App() {
               </div>
             )}
 
-            {nav === 'tamil' && <TamilStudioView initialTab={tamilTab} onToast={pushToast} />}
+            {nav === 'tamil' && (
+              <TamilStudioView
+                initialTab={tamilTab}
+                onTabChange={(nextTab) => navigateTo('tamil', null, nextTab)}
+                onToast={pushToast}
+              />
+            )}
 
             {nav === 'flows' && (
               <FlowsManager

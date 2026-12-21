@@ -5,16 +5,23 @@ import type {
   AuthSession,
   AuthUser,
   BookmarkItem,
+  ConvertDualJsonResponse,
   DagPlanResult,
   DocumentInfo,
+  DualExportJsonResponse,
   EditorOp,
   EvidenceRecord,
   FindingRecord,
+  PairedDocxInfo,
   ProcessingJobRecord,
   ProjectPermission,
   ProjectRecord,
   ReportRecord,
+  TamilAnalysisMode,
+  TamilAnalysisResponse,
   TamilConversionStats,
+  TamilDatasetSummary,
+  TamilStylePreset,
   TamilValidationReport,
   TaskRecord,
   TaskStatus,
@@ -79,6 +86,17 @@ export function extractFilename(res: Response, fallback: string): string {
   }
   const m = cd.match(/filename\s*=\s*"?([^";]+)"?/i);
   return m?.[1] ? m[1] : fallback;
+}
+
+export function base64ToBlob(base64: string, mimeType: string): Blob {
+  const clean = base64.includes(',') ? base64.split(',')[1] : base64;
+  const binary = atob(clean);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mimeType });
 }
 
 export function downloadBlob(blob: Blob, filename: string) {
@@ -189,10 +207,11 @@ export const api = {
       download?: boolean;
       save_in_place?: boolean;
       output_filename?: string;
+      auto_convert_word?: boolean;
     }
   ) {
     const res = await handleResponse(
-      await fetch(`${API_BASE}/editor/${docId}/commit`, {
+      await fetch(`${API_BASE}/editor/${encodeURIComponent(docId)}/commit`, {
         method: 'POST',
         headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(payload),
@@ -206,7 +225,73 @@ export const api = {
         headers: res.headers,
       };
     }
-    return { info: (await res.json()) as DocumentInfo & { commit_stats?: any } };
+    return {
+      info: (await res.json()) as DocumentInfo & { commit_stats?: any; paired_docx?: PairedDocxInfo },
+    };
+  },
+
+  async downloadPairedWord(docId: string, fallbackFilename = 'document_edited.docx') {
+    const res = await handleResponse(
+      await fetch(`${API_BASE}/editor/${encodeURIComponent(docId)}/word`, {
+        method: 'GET',
+        headers: getAuthHeaders(),
+      })
+    );
+    const blob = await res.blob();
+    return {
+      blob,
+      filename: extractFilename(res, fallbackFilename),
+      headers: res.headers,
+    };
+  },
+
+  async exportDual(
+    docId: string,
+    payload: {
+      operations: EditorOp[];
+      bookmarks?: BookmarkItem[];
+      metadata?: Record<string, string>;
+      save_in_place?: boolean;
+      output_filename?: string;
+      format?: 'zip' | 'json';
+      style_preset?: string;
+    }
+  ): Promise<{
+    blob?: Blob;
+    filename?: string;
+    headers?: Headers;
+    json?: DualExportJsonResponse;
+    pdfBlob?: Blob;
+    docxBlob?: Blob;
+  }> {
+    const fmt = payload.format ?? 'zip';
+    const res = await handleResponse(
+      await fetch(`${API_BASE}/editor/${encodeURIComponent(docId)}/export-dual`, {
+        method: 'POST',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ ...payload, format: fmt }),
+      })
+    );
+    const ct = res.headers.get('Content-Type') || '';
+    if (fmt === 'json' || ct.includes('application/json')) {
+      const json = (await res.json()) as DualExportJsonResponse;
+      return {
+        json,
+        pdfBlob: base64ToBlob(json.pdfBase64, 'application/pdf'),
+        docxBlob: base64ToBlob(
+          json.docxBase64,
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+        ),
+        headers: res.headers,
+      };
+    }
+    const blob = await res.blob();
+    const baseName = (payload.output_filename || 'chuvadi-edited').replace(/\.pdf$/i, '');
+    return {
+      blob,
+      filename: extractFilename(res, `${baseName}_dual.zip`),
+      headers: res.headers,
+    };
   },
 
   async filterImage(file: File, preset: string, rotate: number, crop?: number[]) {
@@ -252,7 +337,120 @@ export const api = {
     return res.json();
   },
 
-  // ── Tamil Studio (Validator & Native Tamil PDF-to-Word) ─────────────────────
+  // ── Tamil Studio (Dataset, Analyzer, Exporter, Validator & PDF-to-Word) ────
+  async getTamilDataset(includeEntries = false): Promise<TamilDatasetSummary> {
+    const qs = includeEntries ? '?include_entries=true' : '';
+    return requestJson<TamilDatasetSummary>(`/tamil/dataset${qs}`);
+  },
+
+  async analyzeTamilPdf(
+    file: File,
+    options: {
+      password?: string;
+      pageRange?: string;
+      analysisMode?: TamilAnalysisMode;
+      decodeLegacyFonts?: boolean;
+      cleanOcrArtifacts?: boolean;
+      includeCharacters?: boolean;
+      includePageImages?: boolean;
+      dpi?: number;
+    } = {}
+  ): Promise<TamilAnalysisResponse> {
+    const fd = new FormData();
+    fd.append('file', file);
+    if (options.password) fd.append('password', options.password);
+    if (options.pageRange) fd.append('page_range', options.pageRange);
+    if (options.analysisMode) fd.append('analysis_mode', options.analysisMode);
+    if (options.decodeLegacyFonts !== undefined) {
+      fd.append('decode_legacy_fonts', String(options.decodeLegacyFonts));
+    }
+    if (options.cleanOcrArtifacts !== undefined) {
+      fd.append('clean_ocr_artifacts', String(options.cleanOcrArtifacts));
+    }
+    if (options.includeCharacters !== undefined) {
+      fd.append('include_characters', String(options.includeCharacters));
+    }
+    if (options.includePageImages !== undefined) {
+      fd.append('include_page_images', String(options.includePageImages));
+    }
+    if (options.dpi !== undefined) {
+      fd.append('dpi', String(options.dpi));
+    }
+    return this.postFormJson<TamilAnalysisResponse>('/tamil/analyze', fd);
+  },
+
+  async exportTamilTxt(
+    file: File,
+    options: {
+      password?: string;
+      pageRange?: string;
+      analysisMode?: TamilAnalysisMode;
+      decodeLegacyFonts?: boolean;
+      cleanOcrArtifacts?: boolean;
+    } = {}
+  ): Promise<{ blob: Blob; filename: string; stats: TamilConversionStats | null }> {
+    const fd = new FormData();
+    fd.append('file', file);
+    if (options.password) fd.append('password', options.password);
+    if (options.pageRange) fd.append('page_range', options.pageRange);
+    if (options.analysisMode) fd.append('analysis_mode', options.analysisMode);
+    if (options.decodeLegacyFonts !== undefined) {
+      fd.append('decode_legacy_fonts', String(options.decodeLegacyFonts));
+    }
+    if (options.cleanOcrArtifacts !== undefined) {
+      fd.append('clean_ocr_artifacts', String(options.cleanOcrArtifacts));
+    }
+    const baseName = file.name.replace(/\.pdf$/i, '') || 'tamil_document';
+    const res = await this.postFormBlob('/tamil/export/txt', fd, `${baseName}_tamil.txt`);
+    let stats: TamilConversionStats | null = null;
+    try {
+      const raw = res.headers.get('X-Tamil-Conversion-Stats');
+      if (raw) stats = JSON.parse(raw);
+    } catch {
+      stats = null;
+    }
+    return { blob: res.blob, filename: res.filename, stats };
+  },
+
+  async exportTamilDocx(
+    file: File,
+    options: {
+      password?: string;
+      pageRange?: string;
+      analysisMode?: TamilAnalysisMode;
+      stylePreset?: TamilStylePreset;
+      includePageBorders?: boolean;
+      decodeLegacyFonts?: boolean;
+      cleanOcrArtifacts?: boolean;
+    } = {}
+  ): Promise<{ blob: Blob; filename: string; stats: TamilConversionStats | null }> {
+    const fd = new FormData();
+    fd.append('file', file);
+    if (options.password) fd.append('password', options.password);
+    if (options.pageRange) fd.append('page_range', options.pageRange);
+    if (options.analysisMode) fd.append('analysis_mode', options.analysisMode);
+    if (options.stylePreset) fd.append('style_preset', options.stylePreset);
+    if (options.includePageBorders !== undefined) {
+      fd.append('include_page_borders', String(options.includePageBorders));
+    }
+    if (options.decodeLegacyFonts !== undefined) {
+      fd.append('decode_legacy_fonts', String(options.decodeLegacyFonts));
+    }
+    if (options.cleanOcrArtifacts !== undefined) {
+      fd.append('clean_ocr_artifacts', String(options.cleanOcrArtifacts));
+    }
+    const baseName = file.name.replace(/\.pdf$/i, '') || 'tamil_document';
+    const res = await this.postFormBlob('/tamil/export/docx', fd, `${baseName}_tamil.docx`);
+    let stats: TamilConversionStats | null = null;
+    try {
+      const raw = res.headers.get('X-Tamil-Conversion-Stats');
+      if (raw) stats = JSON.parse(raw);
+    } catch {
+      stats = null;
+    }
+    return { blob: res.blob, filename: res.filename, stats };
+  },
+
   async validateTamilPdf(file: File, password?: string): Promise<TamilValidationReport> {
     const fd = new FormData();
     fd.append('file', file);
@@ -265,10 +463,11 @@ export const api = {
     options: {
       password?: string;
       pageRange?: string;
-      stylePreset?: 'book_qa' | 'clean_document';
+      stylePreset?: 'preserve_template' | 'book_qa' | 'clean_document';
       includePageBorders?: boolean;
       cleanOcrArtifacts?: boolean;
       strictUnicode?: boolean;
+      decodeLegacyFonts?: boolean;
       wordBoxesJson?: string;
     } = {}
   ): Promise<{ blob: Blob; filename: string; stats: TamilConversionStats | null }> {
@@ -286,6 +485,9 @@ export const api = {
     if (options.strictUnicode !== undefined) {
       fd.append('strict_unicode', String(options.strictUnicode));
     }
+    if (options.decodeLegacyFonts !== undefined) {
+      fd.append('decode_legacy_fonts', String(options.decodeLegacyFonts));
+    }
     if (options.wordBoxesJson) fd.append('word_boxes_json', options.wordBoxesJson);
 
     const baseName = file.name.replace(/\.pdf$/i, '') || 'tamil_document';
@@ -298,6 +500,104 @@ export const api = {
       stats = null;
     }
     return { blob: res.blob, filename: res.filename, stats };
+  },
+
+  async convertTamilPdfDual(
+    fileOrFormData: File | FormData,
+    options: {
+      password?: string;
+      pageRange?: string;
+      stylePreset?: 'preserve_template' | 'book_qa' | 'clean_document';
+      includePageBorders?: boolean;
+      cleanOcrArtifacts?: boolean;
+      decodeLegacyFonts?: boolean;
+      wordBoxesJson?: string;
+      outputFormat?: 'json' | 'zip';
+    } = {}
+  ): Promise<{
+    outputFormat: 'json' | 'zip';
+    pdfBlob?: Blob;
+    docxBlob?: Blob;
+    zipBlob?: Blob;
+    pdfFilename?: string;
+    docxFilename?: string;
+    zipFilename?: string;
+    pdfSizeBytes?: number;
+    docxSizeBytes?: number;
+    stats: TamilConversionStats | null;
+    raw?: ConvertDualJsonResponse;
+  }> {
+    let fd: FormData;
+    let fallbackBase = 'tamil_document';
+    let fmt: 'json' | 'zip' = options.outputFormat ?? 'json';
+
+    if (fileOrFormData instanceof FormData) {
+      fd = fileOrFormData;
+      const fmtVal = fd.get('output_format');
+      if (fmtVal === 'zip' || fmtVal === 'json') fmt = fmtVal;
+      else fd.set('output_format', fmt);
+      const f = fd.get('file');
+      if (f instanceof File && f.name) fallbackBase = f.name.replace(/\.pdf$/i, '') || fallbackBase;
+    } else {
+      fd = new FormData();
+      fd.append('file', fileOrFormData);
+      fallbackBase = fileOrFormData.name.replace(/\.pdf$/i, '') || fallbackBase;
+      if (options.password) fd.append('password', options.password);
+      if (options.pageRange) fd.append('page_range', options.pageRange);
+      fd.append('style_preset', options.stylePreset ?? 'preserve_template');
+      fd.append(
+        'include_page_borders',
+        String(options.includePageBorders ?? (options.stylePreset === 'book_qa'))
+      );
+      fd.append('clean_ocr_artifacts', String(options.cleanOcrArtifacts ?? true));
+      fd.append('decode_legacy_fonts', String(options.decodeLegacyFonts ?? true));
+      if (options.wordBoxesJson) fd.append('word_boxes_json', options.wordBoxesJson);
+      fd.append('output_format', fmt);
+    }
+
+    const res = await handleResponse(
+      await fetch(`${API_BASE}/tamil-pdf-to-word/convert-dual`, {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        body: fd,
+      })
+    );
+
+    const ct = res.headers.get('Content-Type') || '';
+    if (fmt === 'zip' && !ct.includes('application/json')) {
+      const zipBlob = await res.blob();
+      let stats: TamilConversionStats | null = null;
+      try {
+        const raw = res.headers.get('X-Tamil-Conversion-Stats');
+        if (raw) stats = JSON.parse(raw);
+      } catch {
+        stats = null;
+      }
+      return {
+        outputFormat: 'zip',
+        zipBlob,
+        zipFilename: extractFilename(res, `${fallbackBase}_dual.zip`),
+        stats,
+      };
+    }
+
+    const data = (await res.json()) as ConvertDualJsonResponse;
+    const pdfBlob = base64ToBlob(data.pdfBase64, 'application/pdf');
+    const docxBlob = base64ToBlob(
+      data.docxBase64,
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    );
+    return {
+      outputFormat: 'json',
+      pdfBlob,
+      docxBlob,
+      pdfFilename: data.pdfFilename || `${fallbackBase}_editable.pdf`,
+      docxFilename: data.docxFilename || `${fallbackBase}_tamil.docx`,
+      pdfSizeBytes: data.pdfSizeBytes ?? pdfBlob.size,
+      docxSizeBytes: data.docxSizeBytes ?? docxBlob.size,
+      stats: (data.stats as TamilConversionStats) ?? null,
+      raw: data,
+    };
   },
 
   // ── Async Jobs & Retention ──────────────────────────────────────────────────

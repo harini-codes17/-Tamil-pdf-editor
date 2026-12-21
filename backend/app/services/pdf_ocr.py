@@ -4,6 +4,7 @@ import pymupdf
 
 from ..security import AppError, parse_page_range
 from .pdf_core import open_pdf_checked
+from .tamil_pdf_fonts import needs_unicode_shaping, render_invisible_ocr_text
 
 
 def _require_finite_number(val: Any, field: str) -> float:
@@ -34,6 +35,7 @@ def _normalize_word_item(w: Any) -> Optional[dict[str, Any]]:
         left = x0
         top = y0
         height = max(4.0, abs(y1 - y0))
+        width = max(4.0, abs(x1 - x0))
     else:
         raw_left = w.get("left", w.get("x"))
         raw_top = w.get("top", w.get("y"))
@@ -42,13 +44,12 @@ def _normalize_word_item(w: Any) -> Optional[dict[str, Any]]:
         left = _require_finite_number(raw_left, "left") if raw_left is not None else 0.0
         top = _require_finite_number(raw_top, "top") if raw_top is not None else 0.0
         height = max(4.0, _require_finite_number(raw_height, "height")) if raw_height is not None else 12.0
-        if raw_width is not None:
-            _require_finite_number(raw_width, "width")
+        width = max(4.0, _require_finite_number(raw_width, "width")) if raw_width is not None else None
 
     txt = (raw_text or "").strip()
     if not txt:
         return None
-    return {"text": txt, "left": left, "top": top, "height": height}
+    return {"text": txt, "left": left, "top": top, "height": height, "width": width}
 
 
 def _normalize_word_boxes_map(raw_map: Any) -> dict[str, dict[str, Any]]:
@@ -168,14 +169,19 @@ def make_pdf_searchable(
                 y0 = w["top"] * sy
                 bh = max(4.0, w["height"] * sy)
                 fs = max(4.0, bh * 0.85)
-                page.insert_text(
-                    pymupdf.Point(x0, y0 + bh * 0.85),
-                    w["text"],
-                    fontsize=fs,
-                    fontname="helv",
-                    render_mode=3,
-                    overlay=True,
-                )
+                if needs_unicode_shaping(w["text"]):
+                    bw = (w["width"] * sx) if w.get("width") is not None else max(80.0, len(w["text"]) * fs * 1.2)
+                    box = pymupdf.Rect(x0, y0, min(page.rect.width, x0 + max(24.0, bw)), min(page.rect.height, y0 + bh + 4.0))
+                    render_invisible_ocr_text(page, box, w["text"], font_size=fs, baseline_y=y0 + bh * 0.85)
+                else:
+                    page.insert_text(
+                        pymupdf.Point(x0, y0 + bh * 0.85),
+                        w["text"],
+                        fontsize=fs,
+                        fontname="helv",
+                        render_mode=3,
+                        overlay=True,
+                    )
                 total_words += 1
             embedded_pages += 1
 

@@ -1,0 +1,24 @@
+{
+  "name": "@chuvadi/ui",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/registry.ts",
+  "types": "./src/registry.ts",
+  "exports": {
+    ".": "./src/registry.ts",
+    "./registry": "./src/registry.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --passWithNoTests"
+  },
+  "dependencies": {
+    "@chuvadi/document-model": "*",
+    "@chuvadi/i18n": "*"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.9"
+  }
+}

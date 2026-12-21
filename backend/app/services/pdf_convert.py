@@ -5,86 +5,209 @@ from xml.sax.saxutils import escape as xml_escape
 import pymupdf
 from PIL import Image
 from docx import Document as DocxDocument
+from docx.enum.section import WD_SECTION
+from docx.enum.table import WD_TABLE_ALIGNMENT
+from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.shared import Inches, Pt, RGBColor
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
-from tamil_pdf_to_word.doc_builder import clean_xml_text
+from tamil_pdf_to_word.converter import (
+    _build_page_font_lookup,
+    _cluster_spans_to_visual_lines,
+    _extract_styled_table,
+    _infer_line_alignment,
+)
+from tamil_pdf_to_word.doc_builder import (
+    BLACK,
+    FONT_NAME,
+    clean_xml_text,
+    configure_section_layout,
+    set_run_font,
+)
 from ..config import PDF_CREATOR, PDF_PRODUCER, SRGB_ICC_PATH
 from ..security import AppError, parse_page_range
 from .pdf_core import open_pdf_checked
 
 
 def pdf_to_docx(pdf_bytes: bytes, password: Optional[str] = None) -> bytes:
-    """Convert PDF to editable DOCX preserving headings, paragraphs, styling, tables, and images."""
+    """
+    Convert PDF to editable DOCX preserving multi-font `w:rFonts`, legacy Tamil decoding,
+    visual-order Tamil normalization, reading-order interleaving, tables, and images.
+    """
     src = open_pdf_checked(pdf_bytes, password)
     docx = DocxDocument()
+    last_dims: Optional[tuple[float, float]] = None
     try:
         for p_idx in range(src.page_count):
             page = src[p_idx]
-            if p_idx > 0:
+            td = page.get_text("dict")
+            raw_blocks = td.get("blocks", [])
+            content_rects = [pymupdf.Rect(b["bbox"]) for b in raw_blocks if b.get("bbox")]
+            if content_rects:
+                min_x0 = min(r.x0 for r in content_rects)
+                max_x1 = max(r.x1 for r in content_rects)
+                min_y0 = min(r.y0 for r in content_rects)
+                max_y1 = max(r.y1 for r in content_rects)
+                lm = max(24.0, min(96.0, min_x0))
+                rm = max(24.0, min(96.0, page.rect.width - max_x1))
+                tm = max(24.0, min(96.0, min_y0))
+                bm = max(24.0, min(96.0, page.rect.height - max_y1))
+            else:
+                lm = rm = tm = bm = 48.0
+
+            dims = (round(float(page.rect.width), 1), round(float(page.rect.height), 1))
+            if p_idx == 0:
+                configure_section_layout(
+                    docx.sections[0],
+                    width_pt=page.rect.width,
+                    height_pt=page.rect.height,
+                    left_margin_pt=lm,
+                    right_margin_pt=rm,
+                    top_margin_pt=tm,
+                    bottom_margin_pt=bm,
+                )
+                last_dims = dims
+            elif last_dims and (abs(dims[0] - last_dims[0]) > 2.0 or abs(dims[1] - last_dims[1]) > 2.0):
+                sec = docx.add_section(WD_SECTION.NEW_PAGE)
+                configure_section_layout(
+                    sec,
+                    width_pt=page.rect.width,
+                    height_pt=page.rect.height,
+                    left_margin_pt=lm,
+                    right_margin_pt=rm,
+                    top_margin_pt=tm,
+                    bottom_margin_pt=bm,
+                )
+                last_dims = dims
+            else:
                 docx.add_page_break()
 
-            table_bboxes = []
+            font_lookup = _build_page_font_lookup(src, page)
+            all_page_spans: list[dict] = []
+            for b in raw_blocks:
+                if b.get("type") == 0:
+                    for ln in b.get("lines", []):
+                        for sp in ln.get("spans", []):
+                            if sp.get("text"):
+                                all_page_spans.append(sp)
+
+            table_bboxes: list[pymupdf.Rect] = []
+            elements: list[tuple[str, tuple[float, float], object]] = []
             try:
                 tabs = page.find_tables()
                 for t in tabs.tables:
                     rows = t.extract()
                     if not rows or not any(any(c for c in r) for r in rows):
                         continue
-                    table_bboxes.append(pymupdf.Rect(t.bbox))
-                    ncols = max(len(r) for r in rows)
-                    wt = docx.add_table(rows=len(rows), cols=ncols)
-                    wt.style = "Table Grid"
-                    for r_i, row in enumerate(rows):
-                        for c_i in range(ncols):
-                            val = row[c_i] if c_i < len(row) and row[c_i] is not None else ""
-                            cell = wt.cell(r_i, c_i)
-                            cell.text = clean_xml_text(str(val).strip())
-                            if r_i == 0:
-                                for run in cell.paragraphs[0].runs:
-                                    run.bold = True
-                    docx.add_paragraph("")
+                    tb = pymupdf.Rect(t.bbox)
+                    table_bboxes.append(tb)
+                    elements.append(("table", (round(tb.y0, 1), tb.x0), t))
             except Exception:
                 pass
 
-            td = page.get_text("dict")
-            blocks = sorted(td.get("blocks", []), key=lambda b: (round(b["bbox"][1], 1), b["bbox"][0]))
-            for b in blocks:
-                if b.get("type") == 0:
+            for b in raw_blocks:
+                btype = b.get("type")
+                if btype == 0:
                     br = pymupdf.Rect(b["bbox"])
-                    if any(br.intersects(tb) for tb in table_bboxes):
+                    if any((br & tb).get_area() > 0.25 * max(1.0, br.get_area()) for tb in table_bboxes):
                         continue
-                    para = docx.add_paragraph()
-                    max_size = 0.0
-                    all_text_len = 0
-                    for ln in b.get("lines", []):
-                        for sp in ln.get("spans", []):
-                            txt = clean_xml_text(sp.get("text", ""))
+                    elements.append(("text", (round(br.y0, 1), br.x0), b))
+                elif btype == 1 and b.get("image"):
+                    br = pymupdf.Rect(b["bbox"])
+                    elements.append(("image", (round(br.y0, 1), br.x0), b))
+
+            elements.sort(key=lambda el: el[1])
+            printable_max_in = max(2.0, (page.rect.width - lm - rm) / 72.0)
+
+            for kind, _, payload in elements:
+                if kind == "table":
+                    rows_cells, col_widths, _, _, _, _ = _extract_styled_table(
+                        payload,
+                        all_page_spans,
+                        font_lookup,
+                        decode_legacy=True,
+                        clean_ocr_artifacts=True,
+                    )
+                    if not rows_cells:
+                        continue
+                    ncols = max((len(r) for r in rows_cells), default=1)
+                    wt = docx.add_table(rows=len(rows_cells), cols=ncols)
+                    wt.alignment = WD_TABLE_ALIGNMENT.CENTER
+                    wt.style = "Table Grid"
+                    for r_i, row in enumerate(rows_cells):
+                        for c_i in range(ncols):
+                            cell = wt.cell(r_i, c_i)
+                            if col_widths and c_i < len(col_widths) and col_widths[c_i] > 10.0:
+                                cell.width = Pt(col_widths[c_i])
+                            cell.paragraphs[0].clear()
+                            cell_lines = row[c_i] if c_i < len(row) else []
+                            for l_idx, line_runs in enumerate(cell_lines):
+                                cp = cell.paragraphs[0] if l_idx == 0 else cell.add_paragraph()
+                                for spec in line_runs:
+                                    txt = clean_xml_text(spec.get("text", ""))
+                                    if not txt:
+                                        continue
+                                    run = cp.add_run(txt)
+                                    set_run_font(
+                                        run,
+                                        size_pt=float(spec.get("size_pt", 9.5)),
+                                        bold=spec.get("bold", False),
+                                        italic=spec.get("italic", False),
+                                        color=spec.get("color", BLACK),
+                                        font_name=str(spec.get("font_name") or FONT_NAME),
+                                    )
+                    docx.add_paragraph("")
+                elif kind == "text":
+                    block_spans = [
+                        sp
+                        for ln in payload.get("lines", [])
+                        for sp in ln.get("spans", [])
+                        if sp.get("text")
+                    ]
+                    vis_lines, _, _, _, _ = _cluster_spans_to_visual_lines(
+                        block_spans,
+                        font_lookup,
+                        decode_legacy=True,
+                        clean_ocr_artifacts=True,
+                    )
+                    for ln_obj in vis_lines:
+                        para = docx.add_paragraph()
+                        para.alignment = _infer_line_alignment(
+                            ln_obj["x0"], ln_obj["x1"], page.rect.width, lm, rm
+                        )
+                        max_size = 0.0
+                        all_text_len = 0
+                        for spec in ln_obj["runs"]:
+                            txt = clean_xml_text(spec.get("text", ""))
                             if not txt:
                                 continue
                             all_text_len += len(txt.strip())
-                            sz = float(sp.get("size", 11.0))
+                            sz = float(spec.get("size_pt", 11.0))
                             max_size = max(max_size, sz)
                             run = para.add_run(txt)
-                            run.font.size = Pt(max(7, min(36, sz)))
-                            flags = int(sp.get("flags", 0))
-                            if flags & 16:
-                                run.bold = True
-                            if flags & 2:
-                                run.italic = True
-                            c = int(sp.get("color", 0))
-                            run.font.color.rgb = RGBColor((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF)
-                        para.add_run(" ")
-                    if max_size >= 16 and all_text_len < 120:
-                        para.style = docx.styles["Heading 1"]
-                    elif max_size >= 13.5 and all_text_len < 120:
-                        para.style = docx.styles["Heading 2"]
-                elif b.get("type") == 1 and b.get("image"):
+                            set_run_font(
+                                run,
+                                size_pt=sz,
+                                bold=spec.get("bold", False),
+                                italic=spec.get("italic", False),
+                                color=spec.get("color", BLACK),
+                                font_name=str(spec.get("font_name") or FONT_NAME),
+                            )
+                        if max_size >= 16 and all_text_len < 120:
+                            para.style = docx.styles["Heading 1"]
+                        elif max_size >= 13.5 and all_text_len < 120:
+                            para.style = docx.styles["Heading 2"]
+                elif kind == "image":
                     try:
-                        img_stream = io.BytesIO(b["image"])
-                        bw_in = max(0.5, min(6.0, (b["bbox"][2] - b["bbox"][0]) / 72.0))
-                        docx.add_picture(img_stream, width=Inches(bw_in))
+                        img_stream = io.BytesIO(payload["image"])
+                        bb = payload["bbox"]
+                        bw_in = max(0.4, min(printable_max_in, (bb[2] - bb[0]) / 72.0))
+                        p_img = docx.add_paragraph()
+                        img_cx = (bb[0] + bb[2]) / 2.0
+                        if abs(img_cx - page.rect.width / 2.0) <= 32.0:
+                            p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                        p_img.add_run().add_picture(img_stream, width=Inches(bw_in))
                     except Exception:
                         pass
 

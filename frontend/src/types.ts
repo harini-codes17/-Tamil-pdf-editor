@@ -108,6 +108,90 @@ export interface TamilConversionStats {
   doubled_vowels_cleaned?: number;
   visual_order_warnings?: number;
   output_bytes?: number;
+  legacy_fonts_decoded?: number;
+  font_fallback_applied?: boolean;
+  fonts_preserved?: string[];
+  spans_upgraded?: number;
+}
+
+export type TamilTab = 'converter' | 'validator';
+export type TamilAnalysisMode = 'auto' | 'text' | 'visual';
+export type TamilStylePreset = 'preserve_template' | 'book_qa' | 'clean_document';
+export type TamilMarkingKind = 'region' | 'table' | 'line' | 'word' | 'character';
+export type TamilMarkingSource = 'unicode_text' | 'legacy_decoded' | 'visual_ocr' | 'word_boxes';
+
+export interface TamilMarkingBox {
+  id: string;
+  kind: TamilMarkingKind;
+  text: string;
+  bbox: [number, number, number, number];
+  confidence: number;
+  source: TamilMarkingSource;
+  category?: string | null;
+  fontName?: string | null;
+  fontSize?: number | null;
+  align?: 'left' | 'center' | 'right' | 'justify' | null;
+}
+
+export interface TamilAnalysisPage {
+  pageNum: number;
+  widthPt: number;
+  heightPt: number;
+  modeUsed: string;
+  regions: TamilMarkingBox[];
+  lines: TamilMarkingBox[];
+  words: TamilMarkingBox[];
+  characters: TamilMarkingBox[];
+  plainText: string;
+  pageImageBase64?: string | null;
+}
+
+export interface TamilAnalysisResponse {
+  filename: string;
+  sizeBytes: number;
+  pageCount: number;
+  modeUsed: string;
+  assessment: string;
+  convertedText: string;
+  stats: TamilConversionStats | Record<string, any>;
+  pages: TamilAnalysisPage[];
+}
+
+export interface TamilDatasetEntry {
+  char: string;
+  codepoints: number[];
+  category: string;
+  base_consonant: string | null;
+  vowel: string | null;
+  vowel_sign: string | null;
+  transliteration: string;
+  visual_parts: string[];
+}
+
+export interface TamilDatasetSummary {
+  standard247Count: number;
+  uyirCount: number;
+  aythamCount: number;
+  meiCount: number;
+  uyirmeiCount: number;
+  granthaCount: number;
+  numeralCount: number;
+  symbolCount: number;
+  totalIndexedCount?: number;
+  totalEntries?: number;
+  categoryCounts?: Record<string, number>;
+  uyir?: string[];
+  aytham?: string;
+  consonants?: string[];
+  mei?: string[];
+  uyirmei?: string[];
+  granthaBases?: string[];
+  granthaAll?: string[];
+  numerals?: string[];
+  symbols?: string[];
+  vowelSigns?: Record<string, string>;
+  entries?: TamilDatasetEntry[];
+  [key: string]: any;
 }
 
 export interface ProjectRecord {
@@ -261,12 +345,46 @@ export interface AuditEvent {
   createdAt: string;
 }
 
+export interface PageFontInfo {
+  xref: number;
+  name: string;
+  basefont: string;
+  family: string;
+  ext: string;
+  embedded: boolean;
+  has_tounicode: boolean;
+  is_tamil_capable: boolean;
+  is_legacy_tamil: boolean;
+  encoding_type: string;
+}
+
+export interface TextSpan {
+  span_id: string;
+  bbox: [number, number, number, number];
+  origin: [number, number];
+  text: string;
+  decoded_text?: string;
+  font: string;
+  basefont?: string;
+  font_family?: string;
+  font_xref?: number | null;
+  size: number;
+  color: string;
+  bold?: boolean;
+  italic?: boolean;
+  flags?: number;
+  line_index?: number;
+  encoding_type?: string;
+}
+
 export interface TextBlock {
   bbox: [number, number, number, number];
   text: string;
+  decoded_text?: string;
   font: string;
   size: number;
   color: string;
+  spans?: TextSpan[];
 }
 
 export interface PageInfo {
@@ -278,6 +396,39 @@ export interface PageInfo {
   has_text: boolean;
   image_count: number;
   text_blocks?: TextBlock[];
+  fonts?: PageFontInfo[];
+}
+
+export interface PairedDocxInfo {
+  available: boolean;
+  filename: string;
+  size_bytes: number;
+  download_url: string;
+  stats?: TamilConversionStats | Record<string, any> | null;
+}
+
+export interface DualExportJsonResponse {
+  doc_id: string;
+  pdfFilename: string;
+  docxFilename: string;
+  pdfSizeBytes: number;
+  docxSizeBytes: number;
+  pdfBase64: string;
+  docxBase64: string;
+  pdfDownloadUrl?: string;
+  docxDownloadUrl?: string;
+  commitStats?: Record<string, any>;
+  conversionStats?: TamilConversionStats | Record<string, any>;
+}
+
+export interface ConvertDualJsonResponse {
+  pdfFilename: string;
+  docxFilename: string;
+  pdfSizeBytes: number;
+  docxSizeBytes: number;
+  pdfBase64: string;
+  docxBase64: string;
+  stats?: TamilConversionStats | Record<string, any>;
 }
 
 export interface BookmarkItem {
@@ -337,12 +488,14 @@ export interface DocumentInfo {
   form_fields: FormFieldItem[];
   links: LinkItem[];
   is_scanned_candidate: boolean;
+  paired_docx?: PairedDocxInfo;
 }
 
 export type EditorTool =
   | 'select'
   | 'edit_text'
   | 'add_text'
+  | 'write_tamil'
   | 'highlight'
   | 'underline'
   | 'squiggly'
@@ -366,6 +519,20 @@ export type EditorTool =
   | 'form_signature'
   | 'redact';
 
+export interface EditorSpanEdit {
+  span_id?: string;
+  rect: [number, number, number, number];
+  text: string;
+  font?: string;
+  fontFamily?: string;
+  fontXref?: number | null;
+  fontSize?: number;
+  color?: string;
+  bold?: boolean;
+  italic?: boolean;
+  fill?: string | null;
+}
+
 export interface EditorOp {
   id: string;
   type:
@@ -384,6 +551,24 @@ export interface EditorOp {
     | 'page_rotate'
     | 'page_delete';
   page: number;
+  span_id?: string;
+  rect?: [number, number, number, number];
+  text?: string;
+  font?: string;
+  fontFamily?: string;
+  fontXref?: number | null;
+  fontSize?: number;
+  color?: string;
+  bold?: boolean;
+  italic?: boolean;
+  align?: 'left' | 'center' | 'right' | 'justify';
+  preserve_other_spans?: boolean;
+  fill?: string | null;
+  spans?: EditorSpanEdit[];
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
   [key: string]: any;
 }
 

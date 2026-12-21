@@ -3,7 +3,10 @@
 
 import io
 import re
+from typing import Any, Optional
+
 from docx import Document
+from docx.enum.section import WD_SECTION
 from docx.enum.table import WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
@@ -18,6 +21,36 @@ FONT_NAME = "Nirmala UI"
 
 _XML_ILLEGAL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
+try:
+    from app.services.tamil_pdf_fonts import clean_font_family as _clean_font_family_ext
+except Exception:
+    _clean_font_family_ext = None
+
+
+def clean_doc_font_name(font_name: Optional[str]) -> tuple[str, bool, bool]:
+    """Strip PDF subset prefixes (`ABCDEF+`) and style suffixes -> (family, bold, italic)."""
+    raw = (font_name or "").strip()
+    if not raw:
+        return FONT_NAME, False, False
+    if _clean_font_family_ext is not None:
+        return _clean_font_family_ext(raw)
+    if "+" in raw:
+        raw = raw.split("+", 1)[1].strip()
+    low = raw.lower()
+    is_bold = any(tok in low for tok in ("bold", "gras", "semibold", "demi", "heavy", "black", "-bd"))
+    is_italic = any(tok in low for tok in ("italic", "oblique", "slant", "-it", "boldit"))
+    cleaned = re.sub(
+        r"[\s,\-]*(?:Regular|Normal|BoldItalic|BoldOblique|Bold|Gras|Semibold|Semilight|Light|Italic|Oblique|MT|PSMT|PS)+$",
+        "",
+        raw,
+        flags=re.IGNORECASE,
+    ).strip(" -_,")
+    return (cleaned or raw), is_bold, is_italic
+
+
+def rgb_int_to_color(color_int: int) -> RGBColor:
+    return RGBColor((color_int >> 16) & 0xFF, (color_int >> 8) & 0xFF, color_int & 0xFF)
+
 
 def clean_xml_text(text: str | None) -> str:
     """Strip XML-illegal ASCII control characters before passing text to python-docx."""
@@ -26,20 +59,45 @@ def clean_xml_text(text: str | None) -> str:
     return _XML_ILLEGAL_RE.sub("", str(text))
 
 
-def set_run_font(run, size_pt=10.5, bold=False, italic=False, color=BLACK, font_name=FONT_NAME):
-    run.font.name = font_name
-    run.font.size = Pt(size_pt)
-    run.bold = bold
-    run.italic = italic
-    run.font.color.rgb = color
+_TAMIL_INSTALLED_FONTS = {
+    "nirmala ui",
+    "latha",
+    "vijaya",
+    "noto sans tamil",
+    "noto serif tamil",
+    "arial unicode ms",
+}
+
+
+def set_run_font(
+    run,
+    size_pt: float = 10.5,
+    bold: Optional[bool] = False,
+    italic: Optional[bool] = False,
+    color: Optional[RGBColor] = BLACK,
+    font_name: str = FONT_NAME,
+):
+    cleaned_name, name_bold, name_italic = clean_doc_font_name(font_name)
+    eff_bold = name_bold if bold is None else bool(bold)
+    eff_italic = name_italic if italic is None else bool(italic)
+    eff_size = max(5.0, min(96.0, float(size_pt)))
+    cs_font = cleaned_name if cleaned_name.lower() in _TAMIL_INSTALLED_FONTS else FONT_NAME
+
+    run.font.name = cleaned_name
+    run.font.size = Pt(eff_size)
+    run.bold = eff_bold
+    run.italic = eff_italic
+    if color is not None:
+        run.font.color.rgb = color
     rPr = run._element.get_or_add_rPr()
     rFonts = rPr.find(qn("w:rFonts"))
     if rFonts is None:
         rFonts = OxmlElement("w:rFonts")
         rPr.insert(0, rFonts)
-    rFonts.set(qn("w:ascii"), font_name)
-    rFonts.set(qn("w:hAnsi"), font_name)
-    rFonts.set(qn("w:cs"), font_name)
+    rFonts.set(qn("w:ascii"), cleaned_name)
+    rFonts.set(qn("w:hAnsi"), cleaned_name)
+    rFonts.set(qn("w:cs"), cs_font)
+    rFonts.set(qn("w:eastAsia"), cs_font)
 
 
 def add_bottom_border(paragraph, color_hex="1A1A1A", sz="6", val="single"):
@@ -94,7 +152,33 @@ def set_page_border(section, color_hex="C81D77"):
     sectPr.append(pgBorders)
 
 
-def create_base_document(include_page_borders: bool = True) -> Document:
+def configure_section_layout(
+    section,
+    *,
+    width_pt: Optional[float] = None,
+    height_pt: Optional[float] = None,
+    left_margin_pt: Optional[float] = None,
+    right_margin_pt: Optional[float] = None,
+    top_margin_pt: Optional[float] = None,
+    bottom_margin_pt: Optional[float] = None,
+) -> None:
+    if width_pt is not None and width_pt > 72:
+        section.page_width = Pt(float(width_pt))
+    if height_pt is not None and height_pt > 72:
+        section.page_height = Pt(float(height_pt))
+    w_ref = float(width_pt or 595.0)
+    h_ref = float(height_pt or 842.0)
+    if left_margin_pt is not None:
+        section.left_margin = Pt(max(18.0, min(w_ref * 0.35, float(left_margin_pt))))
+    if right_margin_pt is not None:
+        section.right_margin = Pt(max(18.0, min(w_ref * 0.35, float(right_margin_pt))))
+    if top_margin_pt is not None:
+        section.top_margin = Pt(max(18.0, min(h_ref * 0.35, float(top_margin_pt))))
+    if bottom_margin_pt is not None:
+        section.bottom_margin = Pt(max(18.0, min(h_ref * 0.35, float(bottom_margin_pt))))
+
+
+def create_base_document(include_page_borders: bool = True, default_font: str = FONT_NAME) -> Document:
     doc = Document()
     section = doc.sections[0]
     section.page_width = Cm(21.0)
@@ -107,7 +191,7 @@ def create_base_document(include_page_borders: bool = True) -> Document:
         set_page_border(section)
 
     normal = doc.styles["Normal"]
-    normal.font.name = FONT_NAME
+    normal.font.name = default_font
     normal.font.size = Pt(10.5)
     normal.font.color.rgb = BLACK
     rPr = normal._element.get_or_add_rPr()
@@ -115,15 +199,92 @@ def create_base_document(include_page_borders: bool = True) -> Document:
     if rFonts is None:
         rFonts = OxmlElement("w:rFonts")
         rPr.insert(0, rFonts)
-    rFonts.set(qn("w:ascii"), FONT_NAME)
-    rFonts.set(qn("w:hAnsi"), FONT_NAME)
-    rFonts.set(qn("w:cs"), FONT_NAME)
+    rFonts.set(qn("w:ascii"), default_font)
+    rFonts.set(qn("w:hAnsi"), default_font)
+    rFonts.set(qn("w:cs"), default_font)
+    rFonts.set(qn("w:eastAsia"), default_font)
     return doc
 
 
 class BookBuilder:
-    def __init__(self, include_page_borders: bool = True):
-        self.doc = create_base_document(include_page_borders=include_page_borders)
+    def __init__(self, include_page_borders: bool = True, style_preset: str = "book_qa"):
+        self.style_preset = style_preset
+        borders = include_page_borders and style_preset != "preserve_template"
+        self.doc = create_base_document(include_page_borders=borders)
+        self._last_page_dims: Optional[tuple[float, float]] = None
+
+    def configure_page_section(
+        self,
+        page_index: int,
+        *,
+        width_pt: float,
+        height_pt: float,
+        left_margin_pt: float = 48.0,
+        right_margin_pt: float = 48.0,
+        top_margin_pt: float = 48.0,
+        bottom_margin_pt: float = 48.0,
+    ) -> None:
+        dims = (round(float(width_pt), 1), round(float(height_pt), 1))
+        if page_index == 0:
+            sec = self.doc.sections[0]
+            configure_section_layout(
+                sec,
+                width_pt=width_pt,
+                height_pt=height_pt,
+                left_margin_pt=left_margin_pt,
+                right_margin_pt=right_margin_pt,
+                top_margin_pt=top_margin_pt,
+                bottom_margin_pt=bottom_margin_pt,
+            )
+            self._last_page_dims = dims
+        elif self._last_page_dims and (
+            abs(dims[0] - self._last_page_dims[0]) > 2.0 or abs(dims[1] - self._last_page_dims[1]) > 2.0
+        ):
+            sec = self.doc.add_section(WD_SECTION.NEW_PAGE)
+            configure_section_layout(
+                sec,
+                width_pt=width_pt,
+                height_pt=height_pt,
+                left_margin_pt=left_margin_pt,
+                right_margin_pt=right_margin_pt,
+                top_margin_pt=top_margin_pt,
+                bottom_margin_pt=bottom_margin_pt,
+            )
+            self._last_page_dims = dims
+        else:
+            self.page_break()
+
+    def add_multi_run_paragraph(
+        self,
+        runs: list[dict[str, Any]],
+        *,
+        align: WD_ALIGN_PARAGRAPH = WD_ALIGN_PARAGRAPH.LEFT,
+        space_before_pt: float = 0.0,
+        space_after_pt: float = 3.0,
+        line_spacing: float = 1.15,
+        left_indent_pt: float = 0.0,
+    ):
+        p = self.doc.add_paragraph()
+        p.alignment = align
+        p.paragraph_format.space_before = Pt(max(0.0, float(space_before_pt)))
+        p.paragraph_format.space_after = Pt(max(0.0, float(space_after_pt)))
+        p.paragraph_format.line_spacing = line_spacing
+        if left_indent_pt > 1.0:
+            p.paragraph_format.left_indent = Pt(float(left_indent_pt))
+        for spec in runs:
+            txt = clean_xml_text(spec.get("text", ""))
+            if not txt:
+                continue
+            r = p.add_run(txt)
+            set_run_font(
+                r,
+                size_pt=float(spec.get("size_pt", 10.5)),
+                bold=spec.get("bold", False),
+                italic=spec.get("italic", False),
+                color=spec.get("color", BLACK),
+                font_name=str(spec.get("font_name") or FONT_NAME),
+            )
+        return p
 
     def page_break(self):
         self.doc.add_page_break()
@@ -169,13 +330,13 @@ class BookBuilder:
             p_topic, color_hex="1A1A1A", sz="10", val="double" if is_mcq else "single"
         )
 
-    def heading(self, text, level=1, color=BLACK):
+    def heading(self, text, level=1, color=BLACK, font_name=FONT_NAME):
         p = self.doc.add_paragraph()
         p.paragraph_format.space_before = Pt(8 if level == 1 else 5)
         p.paragraph_format.space_after = Pt(3)
         p.paragraph_format.keep_with_next = True
         r = p.add_run(clean_xml_text(text))
-        set_run_font(r, size_pt=14 if level == 1 else 12, bold=True, color=color)
+        set_run_font(r, size_pt=14 if level == 1 else 12, bold=True, color=color, font_name=font_name)
         if level == 1:
             add_bottom_border(p, color_hex="CBD5E1", sz="6")
         return p
@@ -217,25 +378,25 @@ class BookBuilder:
         r = p.add_run("(அ)")
         set_run_font(r, size_pt=10.5, bold=True, color=MAGENTA)
 
-    def subheading(self, text, indent_cm=0.8):
+    def subheading(self, text, indent_cm=0.8, font_name=FONT_NAME):
         p = self.doc.add_paragraph()
         p.paragraph_format.space_before = Pt(4)
         p.paragraph_format.space_after = Pt(2)
         p.paragraph_format.left_indent = Cm(indent_cm)
         p.paragraph_format.keep_with_next = True
         r = p.add_run(clean_xml_text(text))
-        set_run_font(r, size_pt=10.5, bold=True, color=BLACK)
+        set_run_font(r, size_pt=10.5, bold=True, color=BLACK, font_name=font_name)
 
-    def answer(self, text, indent_cm=0.8):
+    def answer(self, text, indent_cm=0.8, font_name=FONT_NAME):
         p = self.doc.add_paragraph()
         p.paragraph_format.space_before = Pt(1)
         p.paragraph_format.space_after = Pt(3)
         p.paragraph_format.left_indent = Cm(indent_cm)
         p.paragraph_format.line_spacing = 1.15
         r = p.add_run(clean_xml_text(text))
-        set_run_font(r, size_pt=10.5, bold=False, color=BLACK)
+        set_run_font(r, size_pt=10.5, bold=False, color=BLACK, font_name=font_name)
 
-    def paragraph(self, text, size_pt=10.5, bold=False, italic=False, color=BLACK, indent_cm=0.0):
+    def paragraph(self, text, size_pt=10.5, bold=False, italic=False, color=BLACK, indent_cm=0.0, font_name=FONT_NAME):
         p = self.doc.add_paragraph()
         p.paragraph_format.space_before = Pt(2)
         p.paragraph_format.space_after = Pt(4)
@@ -243,7 +404,7 @@ class BookBuilder:
             p.paragraph_format.left_indent = Cm(indent_cm)
         p.paragraph_format.line_spacing = 1.15
         r = p.add_run(clean_xml_text(text))
-        set_run_font(r, size_pt=size_pt, bold=bold, italic=italic, color=color)
+        set_run_font(r, size_pt=size_pt, bold=bold, italic=italic, color=color, font_name=font_name)
         return p
 
     def bold_prefix_answer(self, prefix, text, indent_cm=0.8):
@@ -257,7 +418,7 @@ class BookBuilder:
         r2 = p.add_run(clean_xml_text(text))
         set_run_font(r2, size_pt=10.5, bold=False, color=BLACK)
 
-    def bullet(self, text, marker="❖", indent_cm=1.3):
+    def bullet(self, text, marker="❖", indent_cm=1.3, font_name=FONT_NAME):
         p = self.doc.add_paragraph()
         p.paragraph_format.space_before = Pt(1)
         p.paragraph_format.space_after = Pt(2)
@@ -265,9 +426,9 @@ class BookBuilder:
         p.paragraph_format.first_line_indent = Cm(-0.5)
         p.paragraph_format.line_spacing = 1.15
         r1 = p.add_run(f"{clean_xml_text(marker)}\t")
-        set_run_font(r1, size_pt=10, bold=False, color=BLACK)
+        set_run_font(r1, size_pt=10, bold=False, color=BLACK, font_name=font_name)
         r2 = p.add_run(clean_xml_text(text))
-        set_run_font(r2, size_pt=10.5, bold=False, color=BLACK)
+        set_run_font(r2, size_pt=10.5, bold=False, color=BLACK, font_name=font_name)
 
     def centered_bold(self, text):
         p = self.doc.add_paragraph()
@@ -348,7 +509,7 @@ class BookBuilder:
         r_ans = p_ans.add_run(clean_xml_text(answer_text))
         set_run_font(r_ans, size_pt=10, bold=True, color=BLACK)
 
-    def add_table(self, rows: list[list[str]]):
+    def add_table(self, rows: list[list[str]], font_name: str = FONT_NAME):
         if not rows:
             return
         ncols = max((len(r) for r in rows), default=1)
@@ -361,23 +522,74 @@ class BookBuilder:
             for c_i in range(ncols):
                 val = clean_xml_text(row[c_i] if c_i < len(row) and row[c_i] is not None else "").strip()
                 cell = wt.cell(r_i, c_i)
-                cell.text = ""
                 p = cell.paragraphs[0]
+                p.clear()
                 run = p.add_run(val)
-                set_run_font(run, size_pt=9.5, bold=(r_i == 0), color=BLACK)
+                set_run_font(run, size_pt=9.5, bold=(r_i == 0), color=BLACK, font_name=font_name)
         self.doc.add_paragraph("")
 
-    def add_image_bytes(self, image_bytes: bytes, width_inches: float = 5.8, caption: str | None = None):
+    def add_styled_table(
+        self,
+        rows_cells: list[list[list[list[dict[str, Any]]]]],
+        *,
+        col_widths_pt: Optional[list[float]] = None,
+    ):
+        if not rows_cells:
+            return
+        ncols = max((len(r) for r in rows_cells), default=1)
+        if ncols < 1:
+            return
+        wt = self.doc.add_table(rows=len(rows_cells), cols=ncols)
+        wt.alignment = WD_TABLE_ALIGNMENT.CENTER
+        wt.style = "Table Grid"
+        for r_i, row in enumerate(rows_cells):
+            for c_i in range(ncols):
+                cell = wt.cell(r_i, c_i)
+                if col_widths_pt and c_i < len(col_widths_pt) and col_widths_pt[c_i] > 10.0:
+                    cell.width = Pt(col_widths_pt[c_i])
+                cell.paragraphs[0].clear()
+                cell_lines = row[c_i] if c_i < len(row) else []
+                if not cell_lines:
+                    continue
+                for l_idx, line_runs in enumerate(cell_lines):
+                    p = cell.paragraphs[0] if l_idx == 0 else cell.add_paragraph()
+                    p.paragraph_format.space_before = Pt(0)
+                    p.paragraph_format.space_after = Pt(1.5)
+                    for spec in line_runs:
+                        txt = clean_xml_text(spec.get("text", ""))
+                        if not txt:
+                            continue
+                        run = p.add_run(txt)
+                        set_run_font(
+                            run,
+                            size_pt=float(spec.get("size_pt", 9.5)),
+                            bold=spec.get("bold", False),
+                            italic=spec.get("italic", False),
+                            color=spec.get("color", BLACK),
+                            font_name=str(spec.get("font_name") or FONT_NAME),
+                        )
+        spacer = self.doc.add_paragraph("")
+        spacer.paragraph_format.space_before = Pt(0)
+        spacer.paragraph_format.space_after = Pt(4)
+
+    def add_image_bytes(
+        self,
+        image_bytes: bytes,
+        width_inches: float = 5.8,
+        caption: str | None = None,
+        align: WD_ALIGN_PARAGRAPH = WD_ALIGN_PARAGRAPH.CENTER,
+        max_width_inches: float = 7.0,
+    ):
         stream = io.BytesIO(image_bytes)
         p = self.doc.add_paragraph()
-        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        p.alignment = align
         p.paragraph_format.space_before = Pt(4)
         p.paragraph_format.space_after = Pt(2)
         run = p.add_run()
-        run.add_picture(stream, width=Inches(max(0.5, min(6.2, width_inches))))
+        run.add_picture(stream, width=Inches(max(0.3, min(max_width_inches, width_inches))))
         if caption:
             cp = self.doc.add_paragraph()
-            cp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            cp.alignment = align
             cp.paragraph_format.space_after = Pt(4)
             cr = cp.add_run(clean_xml_text(caption))
             set_run_font(cr, size_pt=9.0, italic=True, color=MUTED)

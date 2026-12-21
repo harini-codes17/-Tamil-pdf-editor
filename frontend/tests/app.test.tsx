@@ -198,8 +198,8 @@ describe('Chuvadi Studio Frontend Acceptance & Component Tests', () => {
     expect(document.documentElement.getAttribute('dir')).toBe('ltr');
   });
 
-  it('routes ToolsHub (all 21 PDF tools + Tamil routing), Flows, Jobs, Intelligence, Tamil Studio, Auth modal, Security/About, and Editor', async () => {
-    expect(TOOL_CATALOG).toHaveLength(23);
+  it('routes ToolsHub (all 21 PDF tools + Tamil validator routing), Flows, Jobs, Intelligence, Tamil Studio, Auth modal, Security/About, and Editor', async () => {
+    expect(TOOL_CATALOG).toHaveLength(22);
     render(<App />);
 
     // Open Tools view and confirm all 23 catalog titles render
@@ -214,11 +214,10 @@ describe('Chuvadi Studio Frontend Acceptance & Component Tests', () => {
     expect(screen.getByRole('button', { name: /Validate Tamil Unicode & Fonts/i })).toBeInTheDocument();
     expect(window.location.pathname + window.location.search).toBe('/tamil?tab=validator');
 
-    // Switching back to Tools & clicking tamil_pdf_to_word routes to TamilStudioView Converter tab
+    // Tamil PDF to Word (.docx) was removed from ToolsHub; general PDF to Word remains
     fireEvent.click(within(nav).getByRole('button', { name: 'Tools' }));
-    fireEvent.click(screen.getByRole('heading', { name: 'Tamil PDF to Word (.docx)' }));
-    expect(screen.getByRole('button', { name: /Convert Tamil PDF to Word \(\.docx\)/i })).toBeInTheDocument();
-    expect(window.location.pathname).toBe('/tamil');
+    expect(screen.queryByRole('heading', { name: 'Tamil PDF to Word (.docx)' })).not.toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'PDF to Word' })).toBeInTheDocument();
 
     // Clicking a core PDF tool opens ToolWorkspace
     fireEvent.click(within(nav).getByRole('button', { name: 'Tools' }));

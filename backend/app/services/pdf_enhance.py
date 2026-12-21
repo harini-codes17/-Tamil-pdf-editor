@@ -5,6 +5,13 @@ from PIL import Image, UnidentifiedImageError
 
 from ..security import AppError, hex_to_rgb_float, parse_page_range
 from .pdf_core import open_pdf_checked
+from .tamil_pdf_fonts import (
+    clean_font_family,
+    measure_shaped_text_width,
+    needs_unicode_shaping,
+    overlay_shaped_tamil_text,
+    resolve_font_for_text,
+)
 
 
 COMPRESSION_PRESETS = {
@@ -154,7 +161,61 @@ def apply_watermark(
             else:
                 if not text or not text.strip():
                     continue
-                if tile:
+                if needs_unicode_shaping(text):
+                    rf = resolve_font_for_text(doc, font_family="Nirmala UI", bold=True, text=text)
+                    if tile:
+                        wm_fs = font_size * 0.65
+                        tw = max(40.0, measure_shaped_text_width(text, resolved_font=rf, font_size=wm_fs))
+                        step_x = max(140.0, tw * 1.35)
+                        step_y = max(110.0, wm_fs * 2.8)
+                        side = max(tw + 24.0, wm_fs * 2.4) * 1.35
+                        y = 60.0
+                        while y < r.height + 60:
+                            x = 40.0
+                            while x < r.width + 40:
+                                cx_t = x + tw / 2.0
+                                cy_t = y
+                                box = pymupdf.Rect(cx_t - side / 2, cy_t - side / 2, cx_t + side / 2, cy_t + side / 2)
+                                overlay_shaped_tamil_text(
+                                    page,
+                                    box,
+                                    text,
+                                    resolved_font=rf,
+                                    font_size=wm_fs,
+                                    color_rgb=rgb,
+                                    align=1,
+                                    opacity=opacity,
+                                    angle=float(angle),
+                                    pivot=None,
+                                    single_line=True,
+                                    center_vertically=True,
+                                )
+                                x += step_x
+                            y += step_y
+                    else:
+                        cx, cy = r.width / 2, r.height / 2
+                        if position == "top":
+                            cy = r.height * 0.2
+                        elif position == "bottom":
+                            cy = r.height * 0.8
+                        tw = max(40.0, measure_shaped_text_width(text, resolved_font=rf, font_size=font_size))
+                        side = max(tw + 32.0, font_size * 2.5) * 1.35
+                        box = pymupdf.Rect(cx - side / 2, cy - side / 2, cx + side / 2, cy + side / 2)
+                        overlay_shaped_tamil_text(
+                            page,
+                            box,
+                            text,
+                            resolved_font=rf,
+                            font_size=font_size,
+                            color_rgb=rgb,
+                            align=1,
+                            opacity=opacity,
+                            angle=float(angle),
+                            pivot=None,
+                            single_line=True,
+                            center_vertically=True,
+                        )
+                elif tile:
                     step_x = max(140.0, font_size * max(3, len(text)) * 0.55)
                     step_y = max(110.0, font_size * 2.8)
                     y = 60.0
@@ -258,6 +319,32 @@ def apply_header_footer_bates(
             def draw_slot(txt: str, x_align: str, y: float):
                 if not txt:
                     return
+                if needs_unicode_shaping(txt):
+                    rf = resolve_font_for_text(doc, font_family="Nirmala UI", text=txt)
+                    tw = measure_shaped_text_width(txt, resolved_font=rf, font_size=font_size)
+                    if x_align == "left":
+                        x = margin
+                    elif x_align == "center":
+                        x = (r.width - tw) / 2
+                    else:
+                        x = r.width - margin - tw
+                    box = pymupdf.Rect(
+                        max(4.0, x),
+                        max(2.0, y - font_size),
+                        min(r.width - 4.0, max(x + tw + 12.0, x + 40.0)),
+                        min(r.height - 2.0, y + font_size * 0.6),
+                    )
+                    overlay_shaped_tamil_text(
+                        page,
+                        box,
+                        txt,
+                        resolved_font=rf,
+                        font_size=font_size,
+                        color_rgb=rgb,
+                        target_baseline_y=y,
+                        single_line=True,
+                    )
+                    return
                 tw = pymupdf.get_text_length(txt, fontname="helv", fontsize=font_size)
                 if x_align == "left":
                     x = margin
@@ -346,6 +433,19 @@ def apply_find_replace(
             if p_num < 1 or p_num > doc.page_count:
                 continue
             page = doc[p_num - 1]
+            font_index: dict[str, int] = {}
+            try:
+                for f in page.get_fonts(full=True) or []:
+                    fx = int(f[0] or 0)
+                    raw_bf = str(f[3] or f[4] or "").strip()
+                    clean_bf = raw_bf.split("+", 1)[1] if "+" in raw_bf else raw_bf
+                    fam, _, _ = clean_font_family(clean_bf)
+                    for k in (raw_bf, clean_bf, str(f[4] or ""), fam):
+                        if k:
+                            font_index.setdefault(k.lower(), fx)
+            except Exception:
+                pass
+
             inserts = []
             for it in items:
                 rect_vals = it.get("rect")
@@ -358,11 +458,18 @@ def apply_find_replace(
                 rect = pymupdf.Rect(*coords)
                 est_size = max(7.0, min(48.0, rect.height * 0.82))
                 color_rgb = hex_to_rgb_float(it.get("color"), (0.0, 0.0, 0.0))
+                span_font_name = None
+                span_font_xref = None
+                span_bold = None
+                span_italic = None
+                origin_y = rect.y1 - max(1.2, est_size * 0.16)
                 try:
                     td = page.get_text("dict", clip=rect)
                     for b in td.get("blocks", []):
                         for ln in b.get("lines", []):
                             for sp in ln.get("spans", []):
+                                if not sp.get("text"):
+                                    continue
                                 est_size = float(sp.get("size", est_size))
                                 c = int(sp.get("color", 0))
                                 color_rgb = (
@@ -370,26 +477,69 @@ def apply_find_replace(
                                     ((c >> 8) & 255) / 255.0,
                                     (c & 255) / 255.0,
                                 )
+                                sp_font = str(sp.get("font") or "")
+                                span_font_name = sp_font.split("+", 1)[1] if "+" in sp_font else sp_font
+                                fam, nb, ni = clean_font_family(span_font_name)
+                                flags = int(sp.get("flags", 0))
+                                span_bold = bool(flags & 16) or nb
+                                span_italic = bool(flags & 2) or ni
+                                span_font_xref = font_index.get(span_font_name.lower()) or font_index.get(fam.lower())
+                                so = sp.get("origin")
+                                if so and len(so) >= 2:
+                                    origin_y = float(so[1])
                                 raise StopIteration
                 except StopIteration:
                     pass
                 except Exception:
                     pass
-                page.add_redact_annot(rect, fill=(1, 1, 1))
+
                 rep = it.get("replace_with", "")
+                resolved_font = None
                 if rep:
-                    inserts.append((rect, rep, est_size, color_rgb))
+                    resolved_font = resolve_font_for_text(
+                        doc,
+                        font_xref=span_font_xref,
+                        font_name=span_font_name,
+                        font_family=span_font_name,
+                        bold=span_bold,
+                        italic=span_italic,
+                        text=rep,
+                    )
+
+                fill_val = hex_to_rgb_float(it["fill"]) if it.get("fill") else False
+                page.add_redact_annot(rect, fill=fill_val)
+                if rep:
+                    inserts.append((rect, rep, est_size, color_rgb, resolved_font, origin_y))
                 applied += 1
             page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
-            for rect, rep, sz, rgb in inserts:
-                page.insert_text(
-                    pymupdf.Point(rect.x0, rect.y1 - max(1.2, sz * 0.16)),
-                    rep,
-                    fontsize=sz,
-                    fontname="helv",
-                    color=rgb,
-                    overlay=True,
-                )
+            for rect, rep, sz, rgb, rf, origin_y in inserts:
+                if needs_unicode_shaping(rep) or (rf is not None and (rf.font_bytes is not None or rf.source == "mupdf_noto_serif_tamil")):
+                    tw = measure_shaped_text_width(rep, resolved_font=rf, font_size=sz)
+                    box = pymupdf.Rect(
+                        rect.x0,
+                        rect.y0,
+                        min(page.rect.width - 12.0, max(rect.x1 + 4.0, rect.x0 + tw + 4.0)),
+                        rect.y1 + max(4.0, sz * 0.4),
+                    )
+                    overlay_shaped_tamil_text(
+                        page,
+                        box,
+                        rep,
+                        resolved_font=rf,
+                        font_size=sz,
+                        color_rgb=rgb,
+                        target_baseline_y=origin_y,
+                        single_line=True,
+                    )
+                else:
+                    page.insert_text(
+                        pymupdf.Point(rect.x0, origin_y),
+                        rep,
+                        fontsize=sz,
+                        fontname="helv",
+                        color=rgb,
+                        overlay=True,
+                    )
         return doc.tobytes(garbage=3, deflate=True), applied
     finally:
         doc.close()

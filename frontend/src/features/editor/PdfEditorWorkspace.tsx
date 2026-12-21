@@ -7,14 +7,16 @@ import {
   Stamp, Link2, FormInput, ShieldAlert, Undo2, Redo2, Search, Save, Download,
   Printer, ZoomIn, ZoomOut, RotateCw, Trash2, Bookmark, MessageSquare, Layers,
   ChevronLeft, ChevronRight, Grid3x3, Plus, X, ArrowLeft, Maximize2, Check,
-  Waves, ChevronDown,
+  Waves, ChevronDown, Languages, FileText, PackageCheck,
 } from 'lucide-react';
 import type {
-  AppSettings, BookmarkItem, EditorOp, EditorTool, TabSession, TextBlock, ToastMessage,
+  AppSettings, BookmarkItem, EditorOp, EditorTool, TabSession, TextBlock, TextSpan, ToastMessage,
 } from '../../types';
 import { api, downloadBlob } from '../../lib/api';
 import { STAMP_PRESETS } from '../../lib/toolCatalog';
 import { SignaturePadModal } from '../../components/Common';
+import { TamilHandwritingKeyboard } from '../tamil/handwriting/TamilHandwritingKeyboard';
+import { backspaceTamilGrapheme, composeTamilInput } from '../tamil/handwriting/tamilComposer';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfjsWorker;
 
@@ -34,6 +36,55 @@ interface Props {
 }
 
 const uid = () => `op_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+const TAMIL_UNICODE_FONTS = ['Nirmala UI', 'Nirmala Text', 'Noto Serif Tamil'];
+const BASE_EDITOR_FONTS = [
+  { value: 'Helvetica', label: 'Helvetica' },
+  { value: 'Times', label: 'Times New Roman' },
+  { value: 'Courier', label: 'Courier' },
+  { value: 'Nirmala UI', label: 'Nirmala UI (Tamil)' },
+  { value: 'Nirmala Text', label: 'Nirmala Text (Tamil)' },
+  { value: 'Noto Serif Tamil', label: 'Noto Serif Tamil' },
+];
+
+function cleanFontFamily(raw?: string | null): string {
+  if (!raw) return 'Nirmala UI';
+  const stripped = raw.includes('+') ? raw.split('+', 2)[1] : raw;
+  return stripped.trim() || 'Nirmala UI';
+}
+
+function formatActiveFontLabel(span: TextSpan | null, block: TextBlock): string {
+  const rawFont = span?.font_family || cleanFontFamily(span?.font || block.font);
+  const fullName = cleanFontFamily(span?.font || block.font);
+  const hasBoldInName = /bold/i.test(rawFont) || /bold/i.test(fullName);
+  const hasItalicInName = /italic|oblique/i.test(rawFont) || /italic|oblique/i.test(fullName);
+  const baseName = fullName || rawFont;
+  const weightSuffix = !hasBoldInName && span?.bold ? ' Bold' : '';
+  const italicSuffix = !hasItalicInName && span?.italic ? ' Italic' : '';
+  const size = span?.size || block.size || 12;
+  return `${baseName}${weightSuffix}${italicSuffix} • ${size}pt`;
+}
+
+interface EditingBlockState {
+  page: number;
+  block: TextBlock;
+  activeSpan: TextSpan | null;
+  spanDrafts: Record<string, string>;
+  draft: string;
+  cursorPos: number;
+  showHandwriting: boolean;
+}
+
+interface WriteTamilModalState {
+  page: number;
+  x: number;
+  y: number;
+  text: string;
+  cursorPos: number;
+  font: string;
+  fontSize: number;
+  color: string;
+}
 
 interface PromptModalState {
   title: string;
@@ -78,12 +129,15 @@ export const PdfEditorWorkspace: React.FC<Props> = ({
   const [sigModalOpen, setSigModalOpen] = useState(false);
   const [pendingImageUrl, setPendingImageUrl] = useState<string | null>(null);
   const [pendingSigUrl, setPendingSigUrl] = useState<string | null>(null);
-  const [editingBlock, setEditingBlock] = useState<{ page: number; block: TextBlock; draft: string } | null>(null);
+  const [editingBlock, setEditingBlock] = useState<EditingBlockState | null>(null);
+  const [writeTamilModal, setWriteTamilModal] = useState<WriteTamilModalState | null>(null);
   const [promptState, setPromptState] = useState<PromptModalState | null>(null);
   const [promptValue, setPromptValue] = useState('');
   const [promptError, setPromptError] = useState<string | null>(null);
   const [newBookmarkTitle, setNewBookmarkTitle] = useState('');
   const [saving, setSaving] = useState(false);
+  const editTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const writeTamilTextareaRef = useRef<HTMLTextAreaElement>(null);
 
   const openPrompt = (cfg: PromptModalState) => {
     setPromptState(cfg);
@@ -161,6 +215,7 @@ export const PdfEditorWorkspace: React.FC<Props> = ({
       } else if (e.key === 'Escape') {
         setSearchOpen(false);
         setEditingBlock(null);
+        setWriteTamilModal(null);
         setPromptState(null);
         setFormMenuOpen(false);
       }
@@ -251,6 +306,48 @@ export const PdfEditorWorkspace: React.FC<Props> = ({
     if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
+  const detectedDocFonts = React.useMemo(() => {
+    if (!activeTab) return [];
+    const seen = new Set<string>(BASE_EDITOR_FONTS.map((f) => f.value.toLowerCase()));
+    const list: { value: string; label: string }[] = [];
+    for (const pg of activeTab.doc.pages || []) {
+      for (const pf of pg.fonts || []) {
+        const fam = cleanFontFamily(pf.family || pf.basefont);
+        if (!fam || pf.is_legacy_tamil) continue;
+        const key = fam.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        list.push({
+          value: fam,
+          label: pf.is_tamil_capable ? `${fam} (Doc Tamil)` : `${fam} (Doc)`,
+        });
+      }
+      for (const blk of pg.text_blocks || []) {
+        const fams = [blk.font, ...(blk.spans || []).map((s) => s.font_family || s.font)];
+        for (const raw of fams) {
+          const fam = cleanFontFamily(raw);
+          const key = fam.toLowerCase();
+          if (!fam || seen.has(key)) continue;
+          seen.add(key);
+          list.push({ value: fam, label: `${fam} (Doc)` });
+        }
+      }
+    }
+    return list;
+  }, [activeTab]);
+
+  const preferredTamilFont = React.useMemo(() => {
+    if (!activeTab) return 'Nirmala UI';
+    for (const pg of activeTab.doc.pages || []) {
+      const match = (pg.fonts || []).find((f) => f.is_tamil_capable && !f.is_legacy_tamil);
+      if (match) return cleanFontFamily(match.family || match.basefont);
+    }
+    if (TAMIL_UNICODE_FONTS.some((f) => f.toLowerCase() === fontFamily.toLowerCase())) {
+      return fontFamily;
+    }
+    return 'Nirmala UI';
+  }, [activeTab, fontFamily]);
+
   const handleCommit = async (download: boolean) => {
     setSaving(true);
     try {
@@ -260,6 +357,7 @@ export const PdfEditorWorkspace: React.FC<Props> = ({
         save_in_place: true,
         download,
         output_filename: activeTab.doc.filename,
+        auto_convert_word: !download,
       });
       if (download && res.blob) {
         downloadBlob(res.blob, res.filename || activeTab.doc.filename);
@@ -275,7 +373,8 @@ export const PdfEditorWorkspace: React.FC<Props> = ({
           dirty: false,
           version: t.version + 1,
         }));
-        onToast('success', `Applied ${res.info.commit_stats?.operations_applied ?? 0} change(s) to PDF.`);
+        const docxMsg = res.info.paired_docx?.available ? ' Paired Word (.docx) ready.' : '';
+        onToast('success', `Applied ${res.info.commit_stats?.operations_applied ?? 0} change(s) to PDF.${docxMsg}`);
       }
       if (download) {
         onUpdateTab(activeTab.doc.doc_id, (t) => ({
@@ -289,6 +388,57 @@ export const PdfEditorWorkspace: React.FC<Props> = ({
       }
     } catch (e: any) {
       onToast('error', e.message || 'Failed to save PDF changes.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDownloadPairedWord = async () => {
+    setSaving(true);
+    try {
+      const fallback = `${activeTab.doc.filename.replace(/\.pdf$/i, '') || 'document'}_edited.docx`;
+      const res = await api.downloadPairedWord(activeTab.doc.doc_id, activeTab.doc.paired_docx?.filename || fallback);
+      downloadBlob(res.blob, res.filename);
+      onToast('success', `Downloaded Word file: ${res.filename}`);
+    } catch (e: any) {
+      onToast('error', e.message || 'Failed to download paired Word (.docx) file.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleExportDual = async () => {
+    setSaving(true);
+    try {
+      const res = await api.exportDual(activeTab.doc.doc_id, {
+        operations: activeTab.ops,
+        bookmarks: activeTab.bookmarks,
+        save_in_place: true,
+        output_filename: activeTab.doc.filename,
+        format: 'json',
+        style_preset: 'preserve_template',
+      });
+      if (res.pdfBlob && res.docxBlob && res.json) {
+        downloadBlob(res.pdfBlob, res.json.pdfFilename || activeTab.doc.filename);
+        downloadBlob(res.docxBlob, res.json.docxFilename || 'document.docx');
+        onToast(
+          'success',
+          `Exported editable PDF (${res.json.pdfFilename}) + Word (${res.json.docxFilename}).`
+        );
+      } else if (res.blob) {
+        downloadBlob(res.blob, res.filename || 'chuvadi-dual.zip');
+        onToast('success', `Exported dual PDF + Word archive: ${res.filename}`);
+      }
+      onUpdateTab(activeTab.doc.doc_id, (t) => ({
+        ...t,
+        ops: [],
+        history: [],
+        future: [],
+        dirty: false,
+        version: t.version + 1,
+      }));
+    } catch (e: any) {
+      onToast('error', e.message || 'Dual PDF + Word export failed.');
     } finally {
       setSaving(false);
     }
@@ -419,6 +569,11 @@ export const PdfEditorWorkspace: React.FC<Props> = ({
           {toolbarBtn('select', <MousePointer2 size={15} />, 'Select')}
           {toolbarBtn('edit_text', <Edit3 size={15} />, 'Edit Text')}
           {toolbarBtn('add_text', <Type size={15} />, 'Add Text')}
+          {toolbarBtn('write_tamil', <Languages size={15} />, 'Write Tamil', () => {
+            if (!TAMIL_UNICODE_FONTS.some((f) => f.toLowerCase() === fontFamily.toLowerCase())) {
+              setFontFamily(preferredTamilFont);
+            }
+          })}
           <div className="h-5 w-px mx-1" style={{ background: 'var(--border)' }} />
           {toolbarBtn('highlight', <Highlighter size={15} />, 'Highlight')}
           {toolbarBtn('underline', <Underline size={15} />, 'Underline')}
@@ -525,6 +680,7 @@ export const PdfEditorWorkspace: React.FC<Props> = ({
           </button>
           <div className="h-5 w-px mx-1" style={{ background: 'var(--border)' }} />
           <button
+            type="button"
             onClick={() => void handleCommit(false)}
             disabled={saving}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border disabled:opacity-50"
@@ -533,6 +689,7 @@ export const PdfEditorWorkspace: React.FC<Props> = ({
             <Save size={14} /> {saving ? 'Saving…' : 'Apply'}
           </button>
           <button
+            type="button"
             onClick={() => void handleCommit(true)}
             disabled={saving}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold disabled:opacity-50"
@@ -540,6 +697,28 @@ export const PdfEditorWorkspace: React.FC<Props> = ({
           >
             <Download size={14} /> Export PDF
           </button>
+          <button
+            type="button"
+            onClick={() => void handleExportDual()}
+            disabled={saving}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border disabled:opacity-50"
+            style={{ borderColor: 'var(--accent)', color: 'var(--accent)', background: 'var(--accent-soft)' }}
+            title="Apply edits and download both Editable PDF and Template-Preserving Word (.docx)"
+          >
+            <PackageCheck size={14} /> Export PDF + Word
+          </button>
+          {activeTab.doc.paired_docx?.available && (
+            <button
+              type="button"
+              onClick={() => void handleDownloadPairedWord()}
+              disabled={saving}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border disabled:opacity-50"
+              style={{ borderColor: 'var(--success)', color: 'var(--success)' }}
+              title={`Download paired Word file (${activeTab.doc.paired_docx.filename})`}
+            >
+              <FileText size={14} /> Download Word (.docx)
+            </button>
+          )}
         </div>
       </div>
 
@@ -552,7 +731,7 @@ export const PdfEditorWorkspace: React.FC<Props> = ({
           <span className="font-semibold uppercase tracking-wider text-[10px]" style={{ color: 'var(--accent)' }}>
             {tool.replace('_', ' ')}
           </span>
-          {(tool === 'add_text' || tool === 'edit_text') && (
+          {(tool === 'add_text' || tool === 'edit_text' || tool === 'write_tamil') && (
             <>
               <select
                 aria-label="Font family"
@@ -561,9 +740,12 @@ export const PdfEditorWorkspace: React.FC<Props> = ({
                 className="rounded border px-2 py-1 text-xs"
                 style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
               >
-                <option value="Helvetica">Helvetica</option>
-                <option value="Times">Times New Roman</option>
-                <option value="Courier">Courier</option>
+                {BASE_EDITOR_FONTS.map((f) => (
+                  <option key={f.value} value={f.value}>{f.label}</option>
+                ))}
+                {detectedDocFonts.map((f) => (
+                  <option key={f.value} value={f.value}>{f.label}</option>
+                ))}
               </select>
               <input
                 type="number"
@@ -683,8 +865,9 @@ export const PdfEditorWorkspace: React.FC<Props> = ({
               <span style={{ color: 'var(--danger)' }}>Drag over content to permanently remove on Apply/Export</span>
             </div>
           )}
-          {tool === 'edit_text' && <span style={{ color: 'var(--text-muted)' }}>Click any highlighted text block on the page to edit &amp; replace it in the PDF.</span>}
+          {tool === 'edit_text' && <span style={{ color: 'var(--text-muted)' }}>Click any highlighted text block or span on the page to edit &amp; replace it while preserving original fonts.</span>}
           {tool === 'add_text' && <span style={{ color: 'var(--text-muted)' }}>Click anywhere on the page to place a new text box.</span>}
+          {tool === 'write_tamil' && <span style={{ color: 'var(--text-muted)' }}>Click anywhere on the page to open the Handwritten Tamil Keyboard and place Tamil Unicode text.</span>}
           {tool === 'sticky_note' && <span style={{ color: 'var(--text-muted)' }}>Click anywhere on the page to add a sticky note.</span>}
           {tool === 'link' && <span style={{ color: 'var(--text-muted)' }}>Drag a rectangle to create a URL or Go-To-Page link.</span>}
           {tool === 'image' && (
@@ -1018,7 +1201,42 @@ export const PdfEditorWorkspace: React.FC<Props> = ({
                 }}
                 onPushOp={pushOp}
                 onRemoveOp={removeOp}
-                onEditBlock={(block) => setEditingBlock({ page: pageInfo.page_num, block, draft: block.text })}
+                onEditBlock={(block, clickedSpan) => {
+                  const initialSpan = clickedSpan || (block.spans && block.spans.length > 0 ? block.spans[0] : null);
+                  const spanDrafts: Record<string, string> = {};
+                  if (block.spans && block.spans.length > 0) {
+                    for (const sp of block.spans) {
+                      spanDrafts[sp.span_id] = sp.decoded_text ?? sp.text;
+                    }
+                  }
+                  const initialText = initialSpan
+                    ? (initialSpan.decoded_text ?? initialSpan.text)
+                    : (block.decoded_text ?? block.text);
+                  setEditingBlock({
+                    page: pageInfo.page_num,
+                    block,
+                    activeSpan: initialSpan,
+                    spanDrafts,
+                    draft: initialText,
+                    cursorPos: initialText.length,
+                    showHandwriting: false,
+                  });
+                }}
+                onOpenWriteTamil={(pt) => {
+                  setWriteTamilModal({
+                    page: pageInfo.page_num,
+                    x: pt.x,
+                    y: pt.y,
+                    text: '',
+                    cursorPos: 0,
+                    font: TAMIL_UNICODE_FONTS.some((f) => f.toLowerCase() === fontFamily.toLowerCase()) ||
+                      detectedDocFonts.some((f) => f.value.toLowerCase() === fontFamily.toLowerCase())
+                      ? fontFamily
+                      : preferredTamilFont,
+                    fontSize,
+                    color,
+                  });
+                }}
                 onClearPendingImage={() => { setPendingImageUrl(null); setTool('select'); }}
                 onClearPendingSig={() => { setPendingSigUrl(null); setTool('select'); }}
                 onRequestPrompt={openPrompt}
@@ -1143,54 +1361,386 @@ export const PdfEditorWorkspace: React.FC<Props> = ({
         />
       )}
 
-      {/* Inline Text Block Replacement Modal */}
-      {editingBlock && (
+      {/* Inline Text Block / Span Replacement Modal */}
+      {editingBlock && (() => {
+        const spans = editingBlock.block.spans || [];
+        const activeSpan = editingBlock.activeSpan;
+        const origFont = activeSpan?.font || editingBlock.block.font;
+        const origFontFamily = activeSpan?.font_family || cleanFontFamily(origFont);
+        const origFontXref = activeSpan?.font_xref ?? undefined;
+        const origBold = activeSpan?.bold ?? /bold/i.test(origFont);
+        const origItalic = activeSpan?.italic ?? /italic|oblique/i.test(origFont);
+        const origSize = activeSpan?.size || editingBlock.block.size || fontSize;
+        const origColor = activeSpan?.color || editingBlock.block.color || color;
+        const activeFontLabel = formatActiveFontLabel(activeSpan, editingBlock.block);
+
+        const updateActiveDraft = (nextText: string, nextCursor: number) => {
+          setEditingBlock((prev) => {
+            if (!prev) return null;
+            const nextSpanDrafts = { ...prev.spanDrafts };
+            if (prev.activeSpan) {
+              nextSpanDrafts[prev.activeSpan.span_id] = nextText;
+            }
+            return {
+              ...prev,
+              draft: nextText,
+              cursorPos: nextCursor,
+              spanDrafts: nextSpanDrafts,
+            };
+          });
+        };
+
+        const handleHwInsert = (inserted: string) => {
+          const curPos = editTextareaRef.current?.selectionStart ?? editingBlock.cursorPos ?? editingBlock.draft.length;
+          const composed = composeTamilInput(editingBlock.draft, curPos, inserted);
+          updateActiveDraft(composed.text, composed.cursor);
+          setTimeout(() => {
+            if (editTextareaRef.current) {
+              editTextareaRef.current.selectionStart = composed.cursor;
+              editTextareaRef.current.selectionEnd = composed.cursor;
+            }
+          }, 0);
+        };
+
+        const handleHwBackspace = () => {
+          const curPos = editTextareaRef.current?.selectionStart ?? editingBlock.cursorPos ?? editingBlock.draft.length;
+          const next = backspaceTamilGrapheme(editingBlock.draft, curPos);
+          updateActiveDraft(next.text, next.cursor);
+          setTimeout(() => {
+            if (editTextareaRef.current) {
+              editTextareaRef.current.selectionStart = next.cursor;
+              editTextareaRef.current.selectionEnd = next.cursor;
+            }
+          }, 0);
+        };
+
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Edit Text Block (Page ${editingBlock.page})`}
+          >
+            <div
+              className={`w-full ${editingBlock.showHandwriting ? 'max-w-2xl' : 'max-w-lg'} rounded-2xl border p-6 shadow-2xl max-h-[92vh] overflow-y-auto`}
+              style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
+            >
+              <div className="flex justify-between items-center mb-2">
+                <h3 className="font-semibold text-base">Edit Text Block (Page {editingBlock.page})</h3>
+                <button type="button" aria-label="Close edit text dialog" onClick={() => setEditingBlock(null)}><X size={18} /></button>
+              </div>
+
+              {/* Active Font Preservation Badge */}
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                <span
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-xs font-medium"
+                  style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}
+                >
+                  <span className="w-2.5 h-2.5 rounded-full border" style={{ background: origColor, borderColor: 'var(--border)' }} />
+                  Preserving Font: <strong>{activeFontLabel}</strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setEditingBlock((prev) => (prev ? { ...prev, showHandwriting: !prev.showHandwriting } : null))}
+                  className="px-3 py-1 rounded-lg border text-xs font-semibold transition-colors"
+                  style={{
+                    background: editingBlock.showHandwriting ? 'var(--accent)' : 'var(--surface-alt)',
+                    color: editingBlock.showHandwriting ? 'var(--accent-fg)' : 'var(--text)',
+                    borderColor: editingBlock.showHandwriting ? 'var(--accent)' : 'var(--border-strong)',
+                  }}
+                >
+                  ✍ Handwritten Tamil Keyboard
+                </button>
+              </div>
+
+              {/* Per-Span Switcher for Multi-Font / Multi-Span Blocks */}
+              {spans.length > 1 && (
+                <div className="mb-3 space-y-1.5">
+                  <span className="text-[11px] font-semibold block" style={{ color: 'var(--text-muted)' }}>
+                    Spans in this block ({spans.length}) — select span to edit without altering sibling fonts:
+                  </span>
+                  <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto p-2 rounded-xl border" style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}>
+                    {spans.map((sp) => {
+                      const isAct = activeSpan?.span_id === sp.span_id;
+                      const spVal = editingBlock.spanDrafts[sp.span_id] ?? sp.decoded_text ?? sp.text;
+                      const spLabel = sp.font_family || cleanFontFamily(sp.font);
+                      return (
+                        <button
+                          key={sp.span_id}
+                          type="button"
+                          onClick={() =>
+                            setEditingBlock((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    activeSpan: sp,
+                                    draft: spVal,
+                                    cursorPos: spVal.length,
+                                  }
+                                : null
+                            )
+                          }
+                          className="text-start px-2.5 py-1 rounded-lg border text-xs transition-colors max-w-full"
+                          style={{
+                            background: isAct ? 'var(--accent-soft)' : 'var(--surface)',
+                            borderColor: isAct ? 'var(--accent)' : 'var(--border)',
+                          }}
+                        >
+                          <span className="font-semibold truncate block max-w-[200px]">{spVal}</span>
+                          <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                            {spLabel} • {sp.size}pt
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <p className="text-xs mb-2" style={{ color: 'var(--text-muted)' }}>
+                Only the edited span is updated using its original font; sibling spans and document layout remain unchanged.
+              </p>
+              <textarea
+                ref={editTextareaRef}
+                rows={4}
+                autoFocus
+                aria-label="Text block content"
+                value={editingBlock.draft}
+                onChange={(e) => {
+                  const pos = e.target.selectionStart ?? e.target.value.length;
+                  updateActiveDraft(e.target.value, pos);
+                }}
+                onSelect={(e) => {
+                  const pos = (e.target as HTMLTextAreaElement).selectionStart ?? editingBlock.draft.length;
+                  setEditingBlock((prev) => (prev ? { ...prev, cursorPos: pos } : null));
+                }}
+                className="w-full rounded-xl border p-3 text-sm outline-none mb-3"
+                style={{ background: 'var(--surface-alt)', borderColor: 'var(--border-strong)', color: 'var(--text)' }}
+              />
+
+              {editingBlock.showHandwriting && (
+                <div className="mb-3">
+                  <TamilHandwritingKeyboard
+                    compact
+                    activeFontLabel={activeFontLabel}
+                    activeColor={origColor}
+                    onInsert={handleHwInsert}
+                    onBackspace={handleHwBackspace}
+                    onSpace={() => handleHwInsert(' ')}
+                    onClose={() => setEditingBlock((prev) => (prev ? { ...prev, showHandwriting: false } : null))}
+                  />
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2">
+                <button type="button" onClick={() => setEditingBlock(null)} className="px-4 py-2 rounded-lg border text-sm" style={{ borderColor: 'var(--border)' }}>Cancel</button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (spans.length > 1) {
+                      const changedSpans = spans.filter((sp) => {
+                        const orig = sp.decoded_text ?? sp.text;
+                        const edited = editingBlock.spanDrafts[sp.span_id];
+                        return edited !== undefined && edited !== orig;
+                      });
+                      const toStage = changedSpans.length > 0
+                        ? changedSpans
+                        : activeSpan
+                          ? [activeSpan]
+                          : [];
+                      for (const sp of toStage) {
+                        const txt = editingBlock.spanDrafts[sp.span_id] ?? editingBlock.draft;
+                        const spFont = sp.font;
+                        const spFam = sp.font_family || cleanFontFamily(spFont);
+                        const spBold = sp.bold ?? /bold/i.test(spFont);
+                        const spItalic = sp.italic ?? /italic|oblique/i.test(spFont);
+                        pushOp({
+                          id: uid(),
+                          type: 'text_replace',
+                          page: editingBlock.page,
+                          span_id: sp.span_id,
+                          rect: sp.bbox,
+                          text: txt,
+                          font: spFont,
+                          fontFamily: spFam,
+                          fontXref: sp.font_xref ?? undefined,
+                          bold: spBold,
+                          italic: spItalic,
+                          fontSize: sp.size || fontSize,
+                          color: sp.color || color,
+                          align: textAlign,
+                          preserve_other_spans: true,
+                          fill: null,
+                        });
+                      }
+                    } else {
+                      pushOp({
+                        id: uid(),
+                        type: 'text_replace',
+                        page: editingBlock.page,
+                        span_id: activeSpan?.span_id,
+                        rect: activeSpan?.bbox || editingBlock.block.bbox,
+                        text: editingBlock.draft,
+                        font: origFont,
+                        fontFamily: origFontFamily,
+                        fontXref: origFontXref,
+                        bold: origBold,
+                        italic: origItalic,
+                        fontSize: origSize,
+                        color: origColor,
+                        align: textAlign,
+                        preserve_other_spans: true,
+                        fill: null,
+                      });
+                    }
+                    setEditingBlock(null);
+                    onToast('success', 'Text replacement staged with original font. Click Apply or Export PDF + Word to commit.');
+                  }}
+                  className="flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold"
+                  style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
+                >
+                  <Check size={15} /> Stage Edit
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Write Tamil (Handwritten) Placement Modal */}
+      {writeTamilModal && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4"
           role="dialog"
           aria-modal="true"
-          aria-label={`Edit Text Block (Page ${editingBlock.page})`}
+          aria-label={`Write Tamil (Page ${writeTamilModal.page})`}
         >
-          <div className="w-full max-w-lg rounded-2xl border p-6 shadow-2xl" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}>
-            <div className="flex justify-between items-center mb-3">
-              <h3 className="font-semibold text-base">Edit Text Block (Page {editingBlock.page})</h3>
-              <button type="button" aria-label="Close edit text dialog" onClick={() => setEditingBlock(null)}><X size={18} /></button>
+          <div
+            className="w-full max-w-2xl rounded-2xl border p-6 shadow-2xl max-h-[92vh] overflow-y-auto space-y-3"
+            style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
+          >
+            <div className="flex justify-between items-center">
+              <h3 className="font-semibold text-base">✍ Write Handwritten Tamil on Page {writeTamilModal.page}</h3>
+              <button type="button" aria-label="Close write Tamil dialog" onClick={() => setWriteTamilModal(null)}>
+                <X size={18} />
+              </button>
             </div>
-            <p className="text-xs mb-2" style={{ color: 'var(--text-muted)' }}>
-              Original text will be cleanly removed and replaced in the PDF content stream on Apply/Export.
-            </p>
+
+            <div className="grid sm:grid-cols-3 gap-2 text-xs">
+              <label className="block">
+                <span className="font-semibold" style={{ color: 'var(--text-muted)' }}>Tamil Font</span>
+                <select
+                  aria-label="Tamil placement font"
+                  value={writeTamilModal.font}
+                  onChange={(e) => setWriteTamilModal({ ...writeTamilModal, font: e.target.value })}
+                  className="mt-1 w-full rounded-lg border px-2.5 py-1.5 text-xs"
+                  style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}
+                >
+                  {TAMIL_UNICODE_FONTS.map((f) => (
+                    <option key={f} value={f}>{f}</option>
+                  ))}
+                  {detectedDocFonts.map((f) => (
+                    <option key={f.value} value={f.value}>{f.label}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="block">
+                <span className="font-semibold" style={{ color: 'var(--text-muted)' }}>Font Size</span>
+                <input
+                  type="number"
+                  min={8}
+                  max={96}
+                  value={writeTamilModal.fontSize}
+                  onChange={(e) => setWriteTamilModal({ ...writeTamilModal, fontSize: Number(e.target.value) || 14 })}
+                  className="mt-1 w-full rounded-lg border px-2.5 py-1.5 text-xs"
+                  style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}
+                />
+              </label>
+              <label className="block">
+                <span className="font-semibold" style={{ color: 'var(--text-muted)' }}>Color</span>
+                <input
+                  type="color"
+                  value={writeTamilModal.color}
+                  onChange={(e) => setWriteTamilModal({ ...writeTamilModal, color: e.target.value })}
+                  className="mt-1 w-full h-8 rounded-lg border cursor-pointer"
+                  style={{ borderColor: 'var(--border)' }}
+                />
+              </label>
+            </div>
+
             <textarea
-              rows={5}
-              autoFocus
-              aria-label="Text block content"
-              value={editingBlock.draft}
-              onChange={(e) => setEditingBlock({ ...editingBlock, draft: e.target.value })}
-              className="w-full rounded-xl border p-3 text-sm outline-none mb-3"
+              ref={writeTamilTextareaRef}
+              rows={3}
+              aria-label="Handwritten Tamil text draft"
+              placeholder="Write letters below with your mouse or type Tamil Unicode…"
+              value={writeTamilModal.text}
+              onChange={(e) =>
+                setWriteTamilModal({
+                  ...writeTamilModal,
+                  text: e.target.value,
+                  cursorPos: e.target.selectionStart ?? e.target.value.length,
+                })
+              }
+              onSelect={(e) =>
+                setWriteTamilModal((prev) =>
+                  prev ? { ...prev, cursorPos: (e.target as HTMLTextAreaElement).selectionStart ?? prev.text.length } : null
+                )
+              }
+              className="w-full rounded-xl border p-3 text-base outline-none"
               style={{ background: 'var(--surface-alt)', borderColor: 'var(--border-strong)', color: 'var(--text)' }}
             />
-            <div className="flex justify-end gap-2">
-              <button onClick={() => setEditingBlock(null)} className="px-4 py-2 rounded-lg border text-sm" style={{ borderColor: 'var(--border)' }}>Cancel</button>
+
+            <TamilHandwritingKeyboard
+              activeFontLabel={`${writeTamilModal.font} • ${writeTamilModal.fontSize}pt`}
+              activeColor={writeTamilModal.color}
+              onInsert={(inserted) => {
+                const cur = writeTamilTextareaRef.current?.selectionStart ?? writeTamilModal.cursorPos ?? writeTamilModal.text.length;
+                const composed = composeTamilInput(writeTamilModal.text, cur, inserted);
+                setWriteTamilModal({ ...writeTamilModal, text: composed.text, cursorPos: composed.cursor });
+              }}
+              onBackspace={() => {
+                const cur = writeTamilTextareaRef.current?.selectionStart ?? writeTamilModal.cursorPos ?? writeTamilModal.text.length;
+                const next = backspaceTamilGrapheme(writeTamilModal.text, cur);
+                setWriteTamilModal({ ...writeTamilModal, text: next.text, cursorPos: next.cursor });
+              }}
+              onSpace={() => {
+                const cur = writeTamilTextareaRef.current?.selectionStart ?? writeTamilModal.cursorPos ?? writeTamilModal.text.length;
+                const composed = composeTamilInput(writeTamilModal.text, cur, ' ');
+                setWriteTamilModal({ ...writeTamilModal, text: composed.text, cursorPos: composed.cursor });
+              }}
+            />
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" onClick={() => setWriteTamilModal(null)} className="px-4 py-2 rounded-lg border text-sm" style={{ borderColor: 'var(--border)' }}>
+                Cancel
+              </button>
               <button
                 type="button"
+                disabled={!writeTamilModal.text.trim()}
                 onClick={() => {
+                  const chosenFont = writeTamilModal.font || preferredTamilFont || 'Nirmala UI';
                   pushOp({
                     id: uid(),
-                    type: 'text_replace',
-                    page: editingBlock.page,
-                    rect: editingBlock.block.bbox,
-                    text: editingBlock.draft,
-                    font: editingBlock.block.font.toLowerCase().includes('times') ? 'Times' : editingBlock.block.font.toLowerCase().includes('courier') ? 'Courier' : 'Helvetica',
-                    fontSize: editingBlock.block.size || fontSize,
-                    color: editingBlock.block.color || color,
+                    type: 'text_add',
+                    page: writeTamilModal.page,
+                    x: writeTamilModal.x,
+                    y: writeTamilModal.y,
+                    width: 260,
+                    height: 80,
+                    text: writeTamilModal.text.normalize('NFC'),
+                    font: chosenFont,
+                    fontFamily: chosenFont,
+                    fontSize: writeTamilModal.fontSize,
+                    color: writeTamilModal.color,
                     align: textAlign,
                   });
-                  setEditingBlock(null);
-                  onToast('success', 'Text replacement staged. Click Apply or Export PDF to commit.');
+                  setWriteTamilModal(null);
+                  onToast('success', 'Handwritten Tamil text staged on page. Click Apply or Export PDF + Word.');
                 }}
-                className="flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold"
+                className="flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold disabled:opacity-40"
                 style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
               >
-                <Check size={15} /> Stage Edit
+                <Check size={15} /> Place Tamil Text
               </button>
             </div>
           </div>
@@ -1290,14 +1840,15 @@ const EditorPageView: React.FC<{
   styleProps: any;
   onPushOp: (op: EditorOp) => void;
   onRemoveOp: (id: string) => void;
-  onEditBlock: (block: TextBlock) => void;
+  onEditBlock: (block: TextBlock, span?: TextSpan) => void;
+  onOpenWriteTamil: (pt: { x: number; y: number }) => void;
   onClearPendingImage: () => void;
   onClearPendingSig: () => void;
   onRequestPrompt: (cfg: PromptModalState) => void;
   onToast: (kind: ToastMessage['kind'], text: string) => void;
 }> = ({
   pdfDoc, pageInfo, zoom, tool, ops, searchMatches, showHoverBounds, styleProps,
-  onPushOp, onRemoveOp, onEditBlock, onClearPendingImage, onClearPendingSig, onRequestPrompt, onToast,
+  onPushOp, onRemoveOp, onEditBlock, onOpenWriteTamil, onClearPendingImage, onClearPendingSig, onRequestPrompt, onToast,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [size, setSize] = useState({ w: pageInfo.width * zoom, h: pageInfo.height * zoom });
@@ -1340,6 +1891,10 @@ const EditorPageView: React.FC<{
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
     if (tool === 'select' || tool === 'edit_text') return;
     const pt = toPdfPt(e);
+    if (tool === 'write_tamil') {
+      onOpenWriteTamil(pt);
+      return;
+    }
     if (tool === 'add_text') {
       onRequestPrompt({
         title: 'Add Text Box',
@@ -1510,21 +2065,48 @@ const EditorPageView: React.FC<{
       <canvas ref={canvasRef} className="block" />
 
       {tool === 'edit_text' &&
-        (pageInfo.text_blocks || []).map((b, i) => (
-          <div
-            key={i}
-            onClick={() => onEditBlock(b)}
-            title="Click to edit text block"
-            className="absolute cursor-pointer transition-colors rounded-xs hover:bg-cyan-400/20"
-            style={{
-              left: b.bbox[0] * zoom,
-              top: b.bbox[1] * zoom,
-              width: (b.bbox[2] - b.bbox[0]) * zoom,
-              height: (b.bbox[3] - b.bbox[1]) * zoom,
-              border: showHoverBounds ? '1px dashed rgba(0, 153, 204, 0.5)' : '1px solid transparent',
-            }}
-          />
-        ))}
+        (pageInfo.text_blocks || []).map((b, i) => {
+          const spans = b.spans;
+          if (spans && spans.length > 1) {
+            return (
+              <React.Fragment key={`blk_${i}`}>
+                {spans.map((sp, sIdx) => (
+                  <div
+                    key={sp.span_id || `blk_${i}_sp_${sIdx}`}
+                    data-testid={`editor-span-${sp.span_id || `${i}_${sIdx}`}`}
+                    onClick={() => onEditBlock(b, sp)}
+                    title={`Click to edit span (${cleanFontFamily(sp.font_family || sp.font)} • ${sp.size}pt)`}
+                    className="absolute cursor-pointer transition-colors rounded-xs hover:bg-cyan-400/25"
+                    style={{
+                      left: sp.bbox[0] * zoom,
+                      top: sp.bbox[1] * zoom,
+                      width: Math.max(8, (sp.bbox[2] - sp.bbox[0]) * zoom),
+                      height: Math.max(8, (sp.bbox[3] - sp.bbox[1]) * zoom),
+                      border: showHoverBounds ? '1px dashed rgba(0, 153, 204, 0.55)' : '1px solid transparent',
+                    }}
+                  />
+                ))}
+              </React.Fragment>
+            );
+          }
+          const singleSpan = spans && spans.length === 1 ? spans[0] : undefined;
+          return (
+            <div
+              key={singleSpan?.span_id || i}
+              data-testid={singleSpan?.span_id ? `editor-span-${singleSpan.span_id}` : `editor-block-${i}`}
+              onClick={() => onEditBlock(b, singleSpan)}
+              title={`Click to edit (${cleanFontFamily(singleSpan?.font_family || singleSpan?.font || b.font)} • ${singleSpan?.size || b.size}pt)`}
+              className="absolute cursor-pointer transition-colors rounded-xs hover:bg-cyan-400/20"
+              style={{
+                left: b.bbox[0] * zoom,
+                top: b.bbox[1] * zoom,
+                width: (b.bbox[2] - b.bbox[0]) * zoom,
+                height: (b.bbox[3] - b.bbox[1]) * zoom,
+                border: showHoverBounds ? '1px dashed rgba(0, 153, 204, 0.5)' : '1px solid transparent',
+              }}
+            />
+          );
+        })}
 
       <svg
         width={size.w}
@@ -1551,10 +2133,16 @@ const EditorPageView: React.FC<{
 
         {ops.map((op, opIdx) => {
           const opKey = op.id ?? opIdx;
+          const ox = op.x ?? 0;
+          const oy = op.y ?? 0;
+          const ow = op.width ?? 0;
+          const oh = op.height ?? 0;
+          const fs = op.fontSize ?? 14;
+          const r: [number, number, number, number] = op.rect ?? [0, 0, 0, 0];
           if (op.type === 'text_add') {
             return (
               <g key={opKey} onDoubleClick={() => onRemoveOp(op.id)} style={{ cursor: 'pointer' }}>
-                <text x={op.x} y={op.y + op.fontSize} fontSize={op.fontSize} fill={op.color} fontFamily={op.font}>
+                <text x={ox} y={oy + fs} fontSize={fs} fill={op.color} fontFamily={op.fontFamily || op.font}>
                   {op.text}
                 </text>
               </g>
@@ -1563,8 +2151,8 @@ const EditorPageView: React.FC<{
           if (op.type === 'text_replace') {
             return (
               <g key={opKey}>
-                <rect x={op.rect[0]} y={op.rect[1]} width={op.rect[2] - op.rect[0]} height={op.rect[3] - op.rect[1]} fill="#ffffff" stroke="#0099cc" strokeDasharray="3 2" strokeWidth={0.8} />
-                <text x={op.rect[0]} y={op.rect[1] + op.fontSize} fontSize={op.fontSize} fill={op.color} fontFamily={op.font}>{op.text}</text>
+                <rect x={r[0]} y={r[1]} width={r[2] - r[0]} height={r[3] - r[1]} fill="#ffffff" stroke="#0099cc" strokeDasharray="3 2" strokeWidth={0.8} />
+                <text x={r[0]} y={r[1] + fs} fontSize={fs} fill={op.color} fontFamily={op.fontFamily || op.font}>{op.text}</text>
               </g>
             );
           }
@@ -1573,12 +2161,12 @@ const EditorPageView: React.FC<{
             return <path key={opKey} d={d} fill="none" stroke={op.color} strokeWidth={op.width} strokeOpacity={op.opacity} strokeLinecap="round" strokeLinejoin="round" />;
           }
           if (op.type === 'shape') {
-            if (op.shape === 'rect') return <rect key={opKey} x={op.x} y={op.y} width={op.width} height={op.height} stroke={op.color} fill={op.fillColor === 'transparent' ? 'none' : op.fillColor} strokeWidth={op.strokeWidth} opacity={op.opacity} />;
-            if (op.shape === 'ellipse') return <ellipse key={opKey} cx={op.x + op.width / 2} cy={op.y + op.height / 2} rx={op.width / 2} ry={op.height / 2} stroke={op.color} fill={op.fillColor === 'transparent' ? 'none' : op.fillColor} strokeWidth={op.strokeWidth} opacity={op.opacity} />;
-            return <line key={opKey} x1={op.x} y1={op.y} x2={op.x2} y2={op.y2} stroke={op.color} strokeWidth={op.strokeWidth} opacity={op.opacity} />;
+            if (op.shape === 'rect') return <rect key={opKey} x={ox} y={oy} width={ow} height={oh} stroke={op.color} fill={op.fillColor === 'transparent' ? 'none' : op.fillColor} strokeWidth={op.strokeWidth} opacity={op.opacity} />;
+            if (op.shape === 'ellipse') return <ellipse key={opKey} cx={ox + ow / 2} cy={oy + oh / 2} rx={ow / 2} ry={oh / 2} stroke={op.color} fill={op.fillColor === 'transparent' ? 'none' : op.fillColor} strokeWidth={op.strokeWidth} opacity={op.opacity} />;
+            return <line key={opKey} x1={ox} y1={oy} x2={op.x2} y2={op.y2} stroke={op.color} strokeWidth={op.strokeWidth} opacity={op.opacity} />;
           }
           if (op.type === 'markup') {
-            const [x0, y0, x1, y1] = op.rect;
+            const [x0, y0, x1, y1] = r;
             if (op.subtype === 'highlight') return <rect key={opKey} x={x0} y={y0} width={x1 - x0} height={y1 - y0} fill={op.color} opacity={0.4} />;
             if (op.subtype === 'strikeout') return <line key={opKey} x1={x0} y1={(y0 + y1) / 2} x2={x1} y2={(y0 + y1) / 2} stroke={op.color} strokeWidth={2} />;
             return <line key={opKey} x1={x0} y1={y1} x2={x1} y2={y1} stroke={op.color} strokeWidth={2} strokeDasharray={op.subtype === 'squiggly' ? '3 2' : undefined} />;
@@ -1586,41 +2174,41 @@ const EditorPageView: React.FC<{
           if (op.type === 'sticky_note') {
             return (
               <g key={opKey} onClick={() => onToast('info', `Note: ${op.text}`)}>
-                <rect x={op.x} y={op.y} width={18} height={18} rx={3} fill="#fef08a" stroke="#ca8a04" strokeWidth={1.2} />
-                <line x1={op.x + 4} y1={op.y + 6} x2={op.x + 14} y2={op.y + 6} stroke="#854d0e" strokeWidth={1.2} />
-                <line x1={op.x + 4} y1={op.y + 11} x2={op.x + 12} y2={op.y + 11} stroke="#854d0e" strokeWidth={1.2} />
+                <rect x={ox} y={oy} width={18} height={18} rx={3} fill="#fef08a" stroke="#ca8a04" strokeWidth={1.2} />
+                <line x1={ox + 4} y1={oy + 6} x2={ox + 14} y2={oy + 6} stroke="#854d0e" strokeWidth={1.2} />
+                <line x1={ox + 4} y1={oy + 11} x2={ox + 12} y2={oy + 11} stroke="#854d0e" strokeWidth={1.2} />
               </g>
             );
           }
           if (op.type === 'image' || op.type === 'signature') {
-            return <image key={opKey} href={op.dataUrl} x={op.x} y={op.y} width={op.width} height={op.height} preserveAspectRatio="xMidYMid meet" />;
+            return <image key={opKey} href={op.dataUrl} x={ox} y={oy} width={ow} height={oh} preserveAspectRatio="xMidYMid meet" />;
           }
           if (op.type === 'stamp') {
             return (
               <g key={opKey}>
-                <rect x={op.x} y={op.y} width={op.width} height={op.height} fill="none" stroke={op.color} strokeWidth={2.5} opacity={op.opacity} />
-                <text x={op.x + op.width / 2} y={op.y + op.height / 2 + 6} textAnchor="middle" fontSize={18} fontWeight="bold" fill={op.color} opacity={op.opacity}>{op.text}</text>
+                <rect x={ox} y={oy} width={ow} height={oh} fill="none" stroke={op.color} strokeWidth={2.5} opacity={op.opacity} />
+                <text x={ox + ow / 2} y={oy + oh / 2 + 6} textAnchor="middle" fontSize={18} fontWeight="bold" fill={op.color} opacity={op.opacity}>{op.text}</text>
               </g>
             );
           }
           if (op.type === 'redact_box') {
             return (
               <g key={opKey}>
-                <rect x={op.rect[0]} y={op.rect[1]} width={op.rect[2] - op.rect[0]} height={op.rect[3] - op.rect[1]} fill={op.color || '#000000'} />
+                <rect x={r[0]} y={r[1]} width={r[2] - r[0]} height={r[3] - r[1]} fill={op.color || '#000000'} />
                 {op.overlayText && (
-                  <text x={(op.rect[0] + op.rect[2]) / 2} y={(op.rect[1] + op.rect[3]) / 2 + 3} textAnchor="middle" fontSize={9} fill="#fff" fontWeight="bold">{op.overlayText}</text>
+                  <text x={(r[0] + r[2]) / 2} y={(r[1] + r[3]) / 2 + 3} textAnchor="middle" fontSize={9} fill="#fff" fontWeight="bold">{op.overlayText}</text>
                 )}
               </g>
             );
           }
           if (op.type === 'link') {
-            return <rect key={opKey} x={op.rect[0]} y={op.rect[1]} width={op.rect[2] - op.rect[0]} height={op.rect[3] - op.rect[1]} fill="rgba(0, 153, 204, 0.12)" stroke="#0099cc" strokeDasharray="4 2" />;
+            return <rect key={opKey} x={r[0]} y={r[1]} width={r[2] - r[0]} height={r[3] - r[1]} fill="rgba(0, 153, 204, 0.12)" stroke="#0099cc" strokeDasharray="4 2" />;
           }
           if (op.type === 'form_field') {
             return (
               <g key={opKey}>
-                <rect x={op.rect[0]} y={op.rect[1]} width={op.rect[2] - op.rect[0]} height={op.rect[3] - op.rect[1]} fill="rgba(224, 242, 254, 0.7)" stroke="#0d1b3e" strokeWidth={1} />
-                <text x={op.rect[0] + 4} y={op.rect[1] + 12} fontSize={8} fill="#0d1b3e">{op.fieldType}: {op.name}</text>
+                <rect x={r[0]} y={r[1]} width={r[2] - r[0]} height={r[3] - r[1]} fill="rgba(224, 242, 254, 0.7)" stroke="#0d1b3e" strokeWidth={1} />
+                <text x={r[0] + 4} y={r[1] + 12} fontSize={8} fill="#0d1b3e">{op.fieldType}: {op.name}</text>
               </g>
             );
           }

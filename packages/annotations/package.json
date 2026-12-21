@@ -1,0 +1,28 @@
+{
+  "name": "@chuvadi/annotations",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@chuvadi/commands": "*",
+    "@chuvadi/document-model": "*",
+    "@chuvadi/pdf-engine-adapters": "*",
+    "pdf-lib": "1.17.1"
+  },
+  "devDependencies": {
+    "@chuvadi/test-fixtures": "*",
+    "@types/node": "^22.0.0",
+    "pdfjs-dist": "^4.10.38",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.9"
+  }
+}
